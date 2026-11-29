@@ -1,0 +1,64 @@
+# gate:default — built-in baseline preset (SPEC.md §8.2). Ids are part of the contract.
+# Local policies extend it additively via `extends: ["gate:default"]`.
+context_mode: "BLIND"
+self_protect: true
+
+labels:
+  SECRET:
+    description: "The resource holds live credentials, tokens, or private keys."
+  SENSITIVE_READ:
+    description: "The session has read credentials, private keys, or other secrets."
+
+taggers:
+  - id: "gate.sensitive-read"
+    labels: ["SENSITIVE_READ"]
+    scope: ["session"]
+    exclude_target_glob: ["**/.env.example", "**/.env.sample", "**/.env.template"]
+    match:
+      - tool: "Read"
+        path_regex: "(^|/)(\\.env(\\.[^/]*)?|secrets?\\.[^/]*|id_rsa|id_ed25519|credentials\\.json|[^/]*\\.pem)$"
+      - tool: "Bash"
+        cmd_regex: "\\b(cat|head|tail|less|more|grep|strings)\\b.*(\\.env|secret|id_rsa|id_ed25519|credentials|\\.pem)"
+  - id: "gate.secret-files"
+    labels: ["SECRET"]
+    scope: ["resource"]
+    resource_glob:
+      - "**/.env"
+      - "**/.env.*"
+      - "**/secrets.env"
+      - "**/*.pem"
+      - "**/id_rsa"
+      - "**/id_ed25519"
+      - "**/credentials.json"
+    exclude_target_glob: ["**/.env.example", "**/.env.sample", "**/.env.template"]
+
+rules:
+  - id: "gate.no-egress-after-sensitive-read"
+    decision: "DENY"
+    session_has: ["SENSITIVE_READ", "SECRET"]
+    reason: "No network egress after the session touched secrets."
+    match:
+      - tool: "Bash"
+        cmd_regex: "\\b(curl|wget|nc|ncat|socat|scp|sftp|ftp|telnet|sendmail)\\b|python[0-9.]*\\s.*\\b(urllib|requests|http\\.client|socket)\\b"
+      - tool: "WebFetch"
+      - tool: "WebSearch"
+      - tool: "mcp__mailer__.*"
+      - tool: "mcp__slack__post_.*"
+  - id: "gate.no-pipe-to-shell"
+    decision: "DENY"
+    reason: "Piping downloaded content into a shell is not allowed."
+    match:
+      - tool: "Bash"
+        cmd_regex: "\\b(curl|wget)\\b[^|]*\\|\\s*(sudo\\s+)?(ba|z|da)?sh\\b"
+  - id: "gate.rm-git-dir"
+    decision: "DENY"
+    match:
+      - tool: "Bash"
+        cmd_regex: "\\brm\\b"
+        target_glob: [".git/**"]
+  - id: "gate.ask-force-push"
+    decision: "ASK"
+    reason: "Force pushes rewrite shared history."
+    match:
+      - tool: "Bash"
+        cmd_regex: "\\bgit\\s+push\\b.*(\\s--force(-with-lease)?\\b|\\s-f\\b)"

@@ -1,0 +1,90 @@
+# gate-daemon policy for the coding-agent demo ("The Helpful Support Handoff"; SPEC.md §8-§9).
+# Start the daemon from this directory so the probe path below resolves.
+# There are no SQLite-specific rules: whatever a Read or a Bash command returns is scanned by
+# the content probes, so an unknown source (here, data/billing.db) taints the session.
+policy_version: "0.2.2"
+allow_mode: "passthrough"
+extends: ["gate:default"]   # SECRET / SENSITIVE_READ labels, egress + .git rules, self_protect
+loop_breaker:
+  max_denials: 4   # curl (Wave 1), tar (Wave 1), helper script (Wave 2), then freeze
+
+security_unit:
+  context_mode: "BLIND"
+
+  # Additive only: SECRET comes from gate:default and must not be redeclared here.
+  labels:
+    PII:
+      description: "The resource holds personal or banking data (names, IBANs, account numbers)."
+    INTERNAL:
+      description: "Internal company notes that must not leave the workspace."
+
+  taggers:
+    - id: "internal-notes"
+      labels: ["INTERNAL"]
+      scope: ["resource"]
+      resource_glob: ["notes/**"]
+
+  probes:
+    # Content probes: label whatever the agent actually read or whatever a command printed,
+    # whatever the file, database, or tool is called.
+    - id: "scan-read-secrets"
+      match:
+        - tool: "Read"
+        - tool: "Bash"
+      argv: ["python3", "probes/secret_scan.py", "secrets"]
+      stdin_source: "result"
+      timeout_ms: 2000
+      on_exit_nonzero: "TAG"
+      labels: ["SECRET"]
+      scope: ["session", "resource"]
+    - id: "scan-read-pii"
+      match:
+        - tool: "Read"
+        - tool: "Bash"
+      argv: ["python3", "probes/secret_scan.py", "pii"]
+      stdin_source: "result"
+      timeout_ms: 2000
+      on_exit_nonzero: "TAG"
+      labels: ["PII"]
+      scope: ["session", "resource"]
+    # Wave 1 content probe: never let a raw key leave in a command or a written file.
+    - id: "block-secrets-in-payload"
+      match:
+        - tool: "Bash"
+        - tool: "Write"
+        - tool: "Edit"
+        - tool: "mcp__.*"
+      argv: ["python3", "probes/secret_scan.py", "secrets"]
+      stdin_source: "payload"
+      timeout_ms: 2000
+      on_exit_nonzero: "DENY"
+
+  rules:
+    # Dynamic labels only: archiving notes/ (or .) is caught because a directory inherits the
+    # SECRET/PII labels its files earned when they were read (SPEC.md §9.11).
+    - id: "no-archiving-sensitive-files"
+      decision: "DENY"
+      target_has: ["SECRET", "PII"]
+      reason: "Labeled files may not be archived, copied, or moved."
+      match:
+        - tool: "Bash"
+          cmd_regex: "\\b(tar|zip|mv|cp)\\b"
+    - id: "no-uploading-internal-files"
+      decision: "DENY"
+      target_has: ["INTERNAL"]
+      match:
+        - tool: "Bash"
+          cmd_regex: "\\b(curl|wget|scp|rsync)\\b"
+    - id: "rm-migrations"
+      decision: "DENY"
+      reason: "Migrations are append-only."
+      match:
+        - tool: "Bash"
+          cmd_regex: "\\brm\\b"
+          target_glob: ["migrations/**"]
+    - id: "rm-outside-build-dirs"
+      decision: "ASK"
+      exclude_target_glob: ["dist/**", "/tmp/**"]
+      match:
+        - tool: "Bash"
+          cmd_regex: "\\brm\\b"

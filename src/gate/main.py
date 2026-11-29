@@ -1,0 +1,291 @@
+"""FastAPI application factory and CLI entry point for ``gate-daemon``.
+
+Run with ``python -m gate.main`` or
+``uvicorn --factory gate.main:create_app --host 127.0.0.1 --port 8000``.
+``GATE_CONFIG`` and ``GATE_AUDIT_PATH`` override the default file locations.
+``GATE_POLICY_SHA256`` enables the Policy Lock: if it does not match the
+SHA-256 of the policy file, the daemon starts in lockdown and denies every
+action (``SPEC.md`` §7.9). Without the variable, a sibling ``.gate.lock`` written
+by ``gate lock`` is checked instead (``SPEC.md`` §8.3).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, Final
+
+import httpx
+import yaml
+from fastapi import FastAPI
+
+from gate import __version__
+from gate.adapters.authzen import create_authzen_router
+from gate.adapters.claude import ALLOW_MODES, AllowMode, create_claude_router
+from gate.presets import resolve_extends
+from gate.scheduler import Scheduler
+from gate.unit import GateUnit
+from gate.units.lockdown import PolicyLockUnit
+from gate.units.security import SecurityGateUnit, SecurityPolicy
+
+POLICY_DIGEST_ENV: Final = "GATE_POLICY_SHA256"
+LOCKFILE_NAME: Final = ".gate.lock"
+LOCKFILE_VERSION: Final = 1
+_DIGEST_RE: Final = re.compile(r"[0-9a-f]{64}")
+
+
+def load_config(path: Path) -> dict[str, Any]:
+    """Load and minimally validate a ``gate.yaml`` policy file.
+
+    Parameters
+    ----------
+    path : Path
+        Policy file location.
+
+    Returns
+    -------
+    dict[str, Any]
+        Parsed policy document.
+
+    Raises
+    ------
+    ValueError
+        If the document or its required sections are malformed.
+    """
+    return parse_config(path.read_bytes(), str(path))
+
+
+def parse_config(raw: bytes, source: str = "gate.yaml") -> dict[str, Any]:
+    """Parse and minimally validate raw ``gate.yaml`` bytes.
+
+    Parameters
+    ----------
+    raw : bytes
+        File contents (the exact bytes covered by the Policy Lock).
+    source : str
+        Name used in error messages.
+
+    Returns
+    -------
+    dict[str, Any]
+        Parsed policy document with ``extends`` resolved (``SPEC.md`` §8.2).
+
+    Raises
+    ------
+    ValueError
+        If the document or its required sections are malformed.
+    """
+    data = yaml.safe_load(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{source} must contain a YAML mapping")
+    data = resolve_extends(data)
+    if not isinstance(data.get("policy_version"), str):
+        raise ValueError("policy_version must be a string")
+    if not isinstance(data.get("security_unit"), Mapping):
+        raise ValueError("security_unit section is required")
+    loop_breaker = data.get("loop_breaker", {})
+    if not isinstance(loop_breaker, Mapping):
+        raise ValueError("loop_breaker must be a mapping")
+    max_denials = loop_breaker.get("max_denials", 3)
+    if not isinstance(max_denials, int) or isinstance(max_denials, bool) or max_denials < 1:
+        raise ValueError("loop_breaker.max_denials must be a positive integer")
+    if data.get("allow_mode", "passthrough") not in ALLOW_MODES:
+        raise ValueError(f"allow_mode must be one of {list(ALLOW_MODES)}")
+    return data
+
+
+def policy_digest(raw: bytes) -> str:
+    """Return the SHA-256 hex digest of the raw policy bytes.
+
+    Parameters
+    ----------
+    raw : bytes
+        Exact policy file contents.
+
+    Returns
+    -------
+    str
+        Lower-case hex digest.
+    """
+    return hashlib.sha256(raw).hexdigest()
+
+
+def read_lockfile_digest(path: Path) -> str:
+    """Read and validate a ``.gate.lock`` file.
+
+    Parameters
+    ----------
+    path : Path
+        Lockfile location.
+
+    Returns
+    -------
+    str
+        The normalized (stripped, lower-case) 64-hex-digit digest.
+
+    Raises
+    ------
+    ValueError
+        If the file is unreadable, not a JSON object, has the wrong ``version``, or a
+        missing/malformed ``sha256``.
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{path} is unreadable or not JSON ({type(exc).__name__})") from None
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} must contain a JSON object")
+    version = data.get("version")
+    if not isinstance(version, int) or isinstance(version, bool) or version != LOCKFILE_VERSION:
+        raise ValueError(f"{path}: unsupported lockfile version")
+    digest = data.get("sha256")
+    if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest.strip().lower()):
+        raise ValueError(f"{path}: sha256 must be a 64-hex-digit string")
+    return digest.strip().lower()
+
+
+def lockfile_payload(raw: bytes, policy_name: str) -> str:
+    """Render the ``.gate.lock`` contents for a policy.
+
+    Parameters
+    ----------
+    raw : bytes
+        Exact policy file contents.
+    policy_name : str
+        Policy file name (informational).
+
+    Returns
+    -------
+    str
+        JSON text (``sort_keys``, ``indent=2``, trailing newline).
+    """
+    data = {"policy": policy_name, "sha256": policy_digest(raw), "version": LOCKFILE_VERSION}
+    return json.dumps(data, sort_keys=True, indent=2) + "\n"
+
+
+def policy_lock_violation(raw: bytes, lockfile: Path | None = None) -> str | None:
+    """Check the policy bytes against ``GATE_POLICY_SHA256``, else ``lockfile``.
+
+    Parameters
+    ----------
+    raw : bytes
+        Exact policy file contents.
+    lockfile : Path or None
+        Sibling ``.gate.lock``; consulted only when the variable is unset and the
+        file exists.
+
+    Returns
+    -------
+    str or None
+        A lockdown reason on a mismatch or malformed digest/lockfile, else ``None``.
+    """
+    actual = policy_digest(raw)
+    expected = os.environ.get(POLICY_DIGEST_ENV)
+    if expected is not None:
+        if expected.strip().lower() == actual:
+            return None
+        return (
+            "GATE Policy Lock: policy file does not match GATE_POLICY_SHA256; "
+            "all actions denied until the policy is restored or re-locked."
+        )
+    if lockfile is None or not lockfile.exists():
+        return None
+    try:
+        locked = read_lockfile_digest(lockfile)
+    except ValueError:
+        return (
+            f"GATE Policy Lock: {LOCKFILE_NAME} is malformed; "
+            "all actions denied until it is restored or re-locked."
+        )
+    if locked == actual:
+        return None
+    return (
+        f"GATE Policy Lock: policy file does not match {LOCKFILE_NAME}; "
+        "all actions denied until the policy is restored or re-locked."
+    )
+
+
+def create_app(
+    *,
+    config_path: Path | None = None,
+    audit_path: Path | None = None,
+    http_client: httpx.AsyncClient | None = None,
+) -> FastAPI:
+    """Create the ``gate-daemon`` FastAPI application.
+
+    Parameters
+    ----------
+    config_path : Path or None
+        ``gate.yaml`` location (default: ``$GATE_CONFIG`` or ``./gate.yaml``).
+    audit_path : Path or None
+        ``audit.jsonl`` location (default: ``$GATE_AUDIT_PATH`` or ``./audit.jsonl``).
+    http_client : httpx.AsyncClient or None
+        Optional client for Blind Critic calls.
+
+    Returns
+    -------
+    FastAPI
+        Application with the Claude Code and AuthZEN adapters mounted.
+
+    Raises
+    ------
+    ValueError
+        If the policy file is invalid (validated eagerly at startup). A Policy
+        Lock mismatch does not raise: the app starts in lockdown instead.
+    """
+    config_path = config_path or Path(os.environ.get("GATE_CONFIG", "gate.yaml"))
+    audit_path = audit_path or Path(os.environ.get("GATE_AUDIT_PATH", "audit.jsonl"))
+    raw = config_path.read_bytes()
+
+    allow_mode: AllowMode = "passthrough"
+    units: list[GateUnit]
+    unit_configs: dict[str, Mapping[str, Any]]
+    lockdown_reason = policy_lock_violation(raw, config_path.parent / LOCKFILE_NAME)
+    if lockdown_reason is not None:
+        lock = PolicyLockUnit(lockdown_reason)
+        units, unit_configs = [lock], {lock.name: {}}
+        policy_version, max_denials = lock.policy_version, 3
+    else:
+        config = parse_config(raw, str(config_path))
+        policy_version = config["policy_version"]
+        security_config: Mapping[str, Any] = config["security_unit"]
+        SecurityPolicy.from_config(security_config)  # fail fast on an invalid policy
+        if config.get("allow_mode") == "auto_approve":
+            allow_mode = "auto_approve"
+        unit = SecurityGateUnit(policy_version=policy_version, http_client=http_client)
+        units, unit_configs = [unit], {unit.name: security_config}
+        max_denials = config.get("loop_breaker", {}).get("max_denials", 3)
+
+    scheduler = Scheduler(
+        units=units,
+        unit_configs=unit_configs,
+        max_denials=max_denials,
+        policy_version=policy_version,
+        audit_path=audit_path,
+    )
+
+    app = FastAPI(title="gate-daemon", version=__version__)
+    app.state.scheduler = scheduler
+    app.include_router(create_claude_router(scheduler, allow_mode=allow_mode))
+    app.include_router(create_authzen_router(scheduler))
+    return app
+
+
+def main() -> None:
+    """Serve ``gate-daemon`` with uvicorn (``GATE_HOST`` / ``GATE_PORT`` override)."""
+    import uvicorn
+
+    uvicorn.run(
+        "gate.main:create_app",
+        factory=True,
+        host=os.environ.get("GATE_HOST", "127.0.0.1"),
+        port=int(os.environ.get("GATE_PORT", "8000")),
+    )
+
+
+if __name__ == "__main__":
+    main()

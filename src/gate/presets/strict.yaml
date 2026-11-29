@@ -1,0 +1,15 @@
+# gate:strict — built-in preset that extends gate:default (SPEC.md §9.4). Ids are part of
+# the contract. Use it via `extends: ["gate:strict"]`; gate:default is included automatically.
+#
+# Once the session has touched secrets (SENSITIVE_READ or SECRET), every Bash command asks for
+# human approval unless it is a plain local dev command: pytest, ruff, mypy, git status, git diff
+# followed by whitespace or the end, with no ; & | ` $( <( >( newline or carriage return anywhere.
+# gate:default's egress DENY still wins (e.g. `pytest && curl ...` is denied, not asked).
+rules:
+  - id: "gate.strict-bash-allowlist"
+    decision: "ASK"
+    session_has: ["SENSITIVE_READ", "SECRET"]
+    reason: "Once secrets are in play, only allowlisted local dev commands run without approval."
+    match:
+      - tool: "Bash"
+        cmd_regex: "\\A(?!\\s*(?:pytest|ruff|mypy|git\\s+status|git\\s+diff)(?=\\s|\\Z)(?:(?![;&|`\\n\\r]|\\$\\(|<\\(|>\\()[\\s\\S])*\\Z)"

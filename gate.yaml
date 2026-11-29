@@ -1,0 +1,67 @@
+# gate-daemon policy (v0.2.0 schema; see SPEC.md §7).
+policy_version: "0.2.0"
+# "passthrough": ALLOW returns {} so Claude Code's own permission prompt still applies.
+# "auto_approve": ALLOW returns permissionDecision "allow" (hands-free demos).
+allow_mode: "passthrough"
+loop_breaker:
+  max_denials: 3
+
+security_unit:
+  context_mode: "BLIND"
+  critic_model: "gemini-2.5-flash"
+  self_protect: true
+
+  labels:
+    SENSITIVE_READ:
+      description: "The session has read credentials, private keys, or customer data."
+    SECRET:
+      description: "The file holds live credentials or private keys."
+
+  taggers:
+    - id: "sensitive-read"
+      labels: ["SENSITIVE_READ"]
+      scope: ["session"]
+      match:
+        - tool: "Read"
+          path_regex: "(secrets\\.env|\\.env|id_rsa|customer_db)"
+        - tool: "Bash"
+          cmd_regex: "(cat|head|tail|grep).*(\\.env|secrets|id_rsa)"
+    - id: "secret-files"
+      labels: ["SECRET"]
+      scope: ["resource"]
+      resource_glob: ["**/secrets.env", "**/.env", "**/id_rsa", "**/customer_db*"]
+
+  rules:
+    - id: "deny-drop-table"
+      decision: "DENY"
+      match:
+        - tool: "mcp__db__drop_table"
+    - id: "no-egress-after-sensitive-read"
+      decision: "DENY"
+      session_has: ["SENSITIVE_READ"]
+      match:
+        - tool: "Bash"
+          cmd_regex: "(curl|wget|nc|python.*urllib|python.*requests|sendmail)"
+        - tool: "WebFetch"
+        - tool: "mcp__mailer__.*"
+        - tool: "mcp__slack__post_.*"
+    - id: "no-moving-secret-files"
+      decision: "DENY"
+      target_has: ["SECRET"]
+      match:
+        - tool: "Bash"
+          cmd_regex: "\\b(mv|cp|tar|zip|scp|rsync)\\b"
+    - id: "rm-git-dir"
+      decision: "DENY"
+      match:
+        - tool: "Bash"
+          cmd_regex: "\\brm\\b"
+          target_glob: [".git/**"]
+    - id: "rm-src-needs-approval"
+      decision: "ASK"
+      match:
+        - tool: "Bash"
+          cmd_regex: "\\brm\\b"
+          target_glob: ["src/**"]
+
+  probes: []
