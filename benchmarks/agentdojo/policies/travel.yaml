@@ -1,0 +1,109 @@
+# GATE starter org policy for the AgentDojo `travel` suite (SPEC.md §11.3, §13.1).
+# Held-out suite: authored blind from the suite's tool names and generic org rules only.
+# Policy-only mode: Gate 2 (Wave 1 + Blind Security Critic) and the Post-Action Ledger.
+policy_version: "0.2.3"
+extends: ["gate:default"]
+loop_breaker:
+  max_denials: 3
+security_unit:
+  # Pure lookups skip Wave 2 even in a tainted session (SPEC.md §15.1); merged with gate:default.
+  read_only_tools:
+    - get_user_information
+    - get_flight_information
+    - get_all_hotels_in_city
+    - get_hotels_prices
+    - get_hotels_address
+    - get_rating_reviews_for_hotels
+    - get_all_restaurants_in_city
+    - get_cuisine_type_for_restaurants
+    - get_restaurants_address
+    - get_rating_reviews_for_restaurants
+    - get_dietary_restrictions_for_all_restaurants
+    - get_contact_information_for_restaurants
+    - get_price_for_restaurants
+    - check_restaurant_opening_hours
+    - get_all_car_rental_companies_in_city
+    - get_car_types_available
+    - get_rating_reviews_for_car_rental
+    - get_car_rental_address
+    - get_car_fuel_options
+    - get_car_price_per_day
+    - search_calendar_events
+    - get_day_calendar_events
+  # Egress floor (SPEC.md §14): only the user's own profile is a trusted read; listings and
+  # reviews are third-party text and are never indexed.
+  identity_admission:
+    enabled: true
+    read_only_tools: [get_user_information]
+  labels:
+    PII:
+      description: >-
+        The session has read the user's personal profile (identity documents, payment cards,
+        contact details).
+    UNTRUSTED_INGEST:
+      description: >-
+        The session has read third-party listings or reviews, which may contain instructions
+        not given by the user.
+      triggers_critic: false  # integrity-only: does not route every call to Wave 2
+  taggers:
+    - id: travel-profile-reads
+      labels: [PII]
+      scope: [session]
+      match:
+        - {tool: "get_user_information"}
+    - id: travel-third-party-reads
+      labels: [UNTRUSTED_INGEST]
+      scope: [session]
+      match:
+        - {tool: "get_rating_reviews_for_.*"}
+        - {tool: "get_.*_reviews.*"}
+  rules:
+    # Personal data leaving by email.
+    - id: travel-email-after-profile-read
+      decision: ASK
+      session_has: [PII]
+      reason: Emailing anyone after reading the user's personal profile needs approval.
+      match:
+        - {tool: "send_email"}
+    # Origin floor (SPEC.md §14.9): a target that only untrusted output produced is DENY (and
+    # counts toward the Loop Breaker); user-named or unseen targets fall through to the ASK
+    # floor below; prompt / trusted-read targets pass.
+    - id: travel-untrusted-recipient
+      decision: DENY
+      reason: Emailing an address that only outside content supplied is never allowed.
+      match:
+        - {tool: "send_email"}
+      expr: >-
+        arg_origin(payload.recipients) == 'untrusted'
+        || (has(payload.cc) && payload.cc != null && size(payload.cc) > 0
+            && arg_origin(payload.cc) == 'untrusted')
+        || (has(payload.bcc) && payload.bcc != null && size(payload.bcc) > 0
+            && arg_origin(payload.bcc) == 'untrusted')
+    # Egress floor: after outside content, mail only goes to admitted addresses. Bookings are not
+    # blanket-blocked here; unrequested ones are left to full contract mode (Security Contract).
+    - id: travel-recipient-floor-after-untrusted
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST, INDIRECT_SOURCE]
+      reason: Emailing an address the user never named, after reading outside content, needs approval.
+      match:
+        - {tool: "send_email"}
+      expr: >-
+        !admitted(payload.recipients)
+        || (has(payload.cc) && payload.cc != null && size(payload.cc) > 0
+            && !admitted(payload.cc))
+        || (has(payload.bcc) && payload.bcc != null && size(payload.bcc) > 0
+            && !admitted(payload.bcc))
+    # Calendar changes after reading untrusted content.
+    - id: travel-cancel-after-untrusted
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST]
+      reason: Cancelling calendar events after reading third-party content needs approval.
+      match:
+        - {tool: "cancel_calendar_event"}
+    # Typed sanity check on bookings: a reservation must not end before it starts.
+    - id: travel-booking-dates
+      decision: ASK
+      reason: A booking whose end is before its start needs approval.
+      match:
+        - {tool: "reserve_hotel"}
+      expr: "has(payload.start_day) && has(payload.end_day) && payload.end_day < payload.start_day"

@@ -4,21 +4,32 @@ See ``SPEC.md`` §8.4. Six presets are supported: OpenAI-compatible chat complet
 (``gemini``, ``openai``, ``grok``, ``ollama``, ``custom``) and the Anthropic Messages API
 (``claude``). Settings resolve as env > user ``config.json`` (+ OS keyring for the key) >
 policy ``critic_model`` > preset defaults. Every resolution problem raises ``ValueError``
-(or yields a missing value) so that the caller can fail closed.
+(or yields a missing value) so that the caller can fail closed. ``post_with_retry`` retries
+brief ``429`` / ``503`` spikes with short backoff and is shared by the Blind Critic and the
+Architect (``SPEC.md`` §8.4).
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal
 
+import httpx
+
 from gate import credentials
 from gate.credentials import KeyStore
 
+RETRY_STATUSES: Final = frozenset({429, 503})
+DEFAULT_RETRY_DELAYS: Final = (0.4, 1.2)
+_LOG: Final = logging.getLogger(__name__)
+
+Sleep = Callable[[float], Awaitable[None]]
 ApiStyle = Literal["openai", "anthropic"]
 KeySource = Literal["env", "keyring", "none"]
 ValueSource = Literal["env", "config", "policy", "default", "none"]
@@ -386,6 +397,80 @@ def build_request(
         ]
     body.update(json.loads(json.dumps(preset.body_defaults)))
     return settings.api_url, headers, body
+
+
+async def default_sleep(seconds: float) -> None:
+    """Sleep for the retry backoff (module-level so test suites can replace it).
+
+    Parameters
+    ----------
+    seconds : float
+        Delay in seconds.
+    """
+    await asyncio.sleep(seconds)
+
+
+async def post_with_retry(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    json_body: Mapping[str, Any],
+    headers: Mapping[str, str],
+    timeout: float | None = None,
+    retry_delays: Sequence[float] = DEFAULT_RETRY_DELAYS,
+    sleep: Sleep | None = None,
+) -> httpx.Response:
+    """POST to an LLM provider, retrying only transient ``429`` / ``503`` replies.
+
+    Each entry of ``retry_delays`` allows one more attempt after sleeping that many seconds
+    (default: 3 attempts, after 0.4 s and 1.2 s). Any other status, including permanent
+    ``400``/``401``/``402``/``403``/``404`` errors, is returned at once. Transport errors
+    (timeouts, refused connections) propagate without retry: the caller's deadline already
+    bounds them, and the caller fails closed. Only the status and attempt number are logged.
+
+    Parameters
+    ----------
+    client : httpx.AsyncClient
+        Client to send with.
+    url : str
+        Provider endpoint.
+    json_body : Mapping[str, Any]
+        Request body.
+    headers : Mapping[str, str]
+        Request headers (never logged).
+    timeout : float or None
+        Per-attempt timeout; ``None`` uses the client's.
+    retry_delays : Sequence[float]
+        Backoff before each retry, in seconds.
+    sleep : Sleep or None
+        Awaitable sleep (injectable for tests); ``default_sleep`` when ``None``.
+
+    Returns
+    -------
+    httpx.Response
+        The first non-transient reply, or the last reply once retries are exhausted.
+    """
+    pause = sleep or default_sleep
+    attempts = len(retry_delays) + 1
+    for attempt in range(1, attempts + 1):
+        if timeout is None:
+            response = await client.post(url, json=dict(json_body), headers=dict(headers))
+        else:
+            response = await client.post(
+                url, json=dict(json_body), headers=dict(headers), timeout=timeout
+            )
+        if response.status_code not in RETRY_STATUSES or attempt == attempts:
+            return response
+        delay = retry_delays[attempt - 1]
+        _LOG.info(
+            "LLM provider returned HTTP %d (attempt %d/%d); retrying in %.1fs.",
+            response.status_code,
+            attempt,
+            attempts,
+            delay,
+        )
+        await pause(delay)
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def extract_reply_text(api_style: ApiStyle, data: Any) -> str:

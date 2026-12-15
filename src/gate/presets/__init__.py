@@ -150,6 +150,7 @@ def resolve_extends(document: Mapping[str, Any]) -> dict[str, Any]:
         "rules": [],
         "probes": [],
     }
+    read_only: list[str] = []
     preset_ids: set[str] = set()
     for name in names:
         preset = load_preset(name)
@@ -161,6 +162,7 @@ def resolve_extends(document: Mapping[str, Any]) -> dict[str, Any]:
             for item in preset.get(section, []):
                 preset_ids.add(str(item.get("id")))
                 merged[section].append(item)
+        read_only += preset.get("read_only_tools", [])
 
     labels = local.pop("labels", None) or {}
     if not isinstance(labels, Mapping):
@@ -186,6 +188,13 @@ def resolve_extends(document: Mapping[str, Any]) -> dict[str, Any]:
                     f"'{RESERVED_ID_PREFIX}' prefix"
                 )
             merged[section].append(item)
+
+    local_read_only = local.pop("read_only_tools", None) or []
+    if not isinstance(local_read_only, list):
+        raise ValueError("security_unit.read_only_tools must be a list")
+    read_only += local_read_only
+    if read_only:  # union, first occurrence wins (presets first, then local)
+        merged["read_only_tools"] = list(dict.fromkeys(read_only))
 
     local.pop("self_protect", None)
     merged.update(local)  # context_mode, critic_model, and unknown keys (rejected later)

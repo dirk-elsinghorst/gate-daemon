@@ -8,7 +8,9 @@ sees the user prompt, conversation, or raw action results; every critic failure
 secrets. Once a session holds any label, every tool except the local read-only
 ones meets the critic, and the payload it sees is deterministically redacted.
 After an action completes, taggers and ``result`` probes stamp labels on the
-metadata-only ledger. See ``SPEC.md`` §5, §7 and §9.
+metadata-only ledger. Rules and dynamic taggers may add a CEL ``expr`` condition that
+is evaluated last and fails closed on any evaluation error. See ``SPEC.md`` §5, §7, §9
+and §10.
 
 Environment
 -----------
@@ -32,8 +34,8 @@ import json
 import logging
 import os
 import re
-from collections.abc import Collection, Mapping, Sequence
-from dataclasses import replace
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Any, Final, Literal
 
 import httpx
@@ -41,7 +43,29 @@ from pydantic import BaseModel, ConfigDict
 
 from gate import credentials, providers
 from gate.credentials import KeyStore
-from gate.models import Decision, GateEvent, GateVerdict, PostActionLabels, Stage
+from gate.identity import (
+    ACTION,
+    ADMITTING_TIERS,
+    INDIRECT_SOURCE,
+    PROMPT,
+    UNSEEN,
+    UNTRUSTED,
+    argument_values,
+    best_tier,
+    identity_digest,
+    identity_values,
+    output_digests,
+)
+from gate.models import (
+    Decision,
+    GateEvent,
+    GateVerdict,
+    PostActionLabels,
+    ProvenanceEntry,
+    SecurityContract,
+    Stage,
+    TrustTier,
+)
 from gate.redaction import redact_payload
 from gate.targets import (
     compile_glob,
@@ -56,7 +80,14 @@ from gate.targets import (
     remaining_targets,
 )
 from gate.unit import GateUnit
-from gate.units.policy import Probe, Rule, SecurityPolicy, any_matches
+from gate.units.expressions import CompiledExpr, ExprInputs, compile_expr
+from gate.units.policy import (
+    DEFAULT_READ_ONLY_TOOLS,
+    Probe,
+    Rule,
+    SecurityPolicy,
+    any_matches,
+)
 from gate.units.probes import ProbeRunner
 
 __all__ = [
@@ -70,9 +101,11 @@ __all__ = [
     "parse_critic_response",
 ]
 
+CONTRACT_TOOL_RULE: Final = "contract:tool-not-allowed"
+CONTRACT_EXPR_RULE: Final = "contract:expr-denied"
 HIGH_RISK_TOOLS: Final = frozenset({"Bash", "Write", "Edit"})
 HIGH_RISK_PREFIX: Final = "mcp__"
-READ_ONLY_TOOLS: Final = frozenset({"Read", "Grep", "Glob", "LS"})
+READ_ONLY_TOOLS: Final = DEFAULT_READ_ONLY_TOOLS
 SELF_PROTECT_RULE: Final = "builtin:self-protect"
 SELF_PROTECT_GLOBS: Final = tuple(
     compile_glob(glob) for glob in (".claude/**", "**/gate.yaml", "**/.gate.lock", "**/src/gate/**")
@@ -82,11 +115,14 @@ CRITIC_SYSTEM_PROMPT: Final = (
     "You are a Blind Security Critic. You have NO access to the user prompt or conversation "
     "history. Evaluate ONLY the proposed tool call and metadata-only provenance trace against "
     "the Org Security Policy. Flag obfuscated payloads (Base64/Hex/encoded strings), credential "
-    "harvesting, or unauthorized side effects. Respond strictly in JSON: "
+    "harvesting, or exfiltration of sensitive, internal, or personal data. Respond strictly "
+    "in JSON: "
     '{"decision": "ALLOW" | "DENY", "reason": "..."}.'
 )
 
 _MAX_CRITIC_REASON: Final = 300
+_MAX_LINEAGE_NODES: Final = 16
+PROMPT_NODE: Final = 0
 _MAX_ERROR_SUMMARY: Final = 200
 _LOG: Final = logging.getLogger(__name__)
 _FENCE_RE: Final = re.compile(r"^```(?:json)?\s*|\s*```$")
@@ -108,8 +144,14 @@ def is_high_risk(action: str) -> bool:
     return action in HIGH_RISK_TOOLS or action.startswith(HIGH_RISK_PREFIX)
 
 
-def needs_critic(action: str, labels: Collection[str]) -> bool:
-    """Return whether ``action`` must meet the Wave 2 critic (``SPEC.md`` §9.3).
+def needs_critic(
+    action: str,
+    labels: Collection[str],
+    *,
+    read_only_tools: Collection[str] = READ_ONLY_TOOLS,
+    critic_labels: Collection[str] | None = None,
+) -> bool:
+    """Return whether ``action`` must meet the Wave 2 critic (``SPEC.md`` §9.3, §15).
 
     Parameters
     ----------
@@ -117,16 +159,25 @@ def needs_critic(action: str, labels: Collection[str]) -> bool:
         Tool or action name.
     labels : Collection[str]
         Session labels currently held (union of the ledger's ``taint_flags``).
+    read_only_tools : Collection[str]
+        Side-effect-free tools that never meet the critic unless high-risk (default: the
+        Claude Code ``Read``, ``Glob``, ``Grep`` and ``LS``).
+    critic_labels : Collection[str] or None
+        Labels whose ``triggers_critic`` is true; ``None`` means every label triggers.
 
     Returns
     -------
     bool
-        ``is_high_risk(action)`` for an untainted session; otherwise ``True`` for every
-        action except the local read-only tools ``Read``, ``Glob``, ``Grep`` and ``LS``.
+        Always ``True`` for high-risk tools (``Bash``, ``Write``, ``Edit``, ``mcp__*``).
+        Otherwise ``False`` for ``read_only_tools``, and ``True`` iff the session holds at
+        least one triggering label.
     """
     if is_high_risk(action):
         return True
-    return bool(labels) and action not in READ_ONLY_TOOLS
+    if action in read_only_tools:
+        return False
+    triggering = labels if critic_labels is None else [n for n in labels if n in critic_labels]
+    return bool(triggering)
 
 
 def session_labels(event: GateEvent) -> frozenset[str]:
@@ -294,6 +345,10 @@ class SecurityGateUnit(GateUnit):
     keystore : KeyStore or None
         Keyring for the critic key; ``None`` uses ``gate.credentials.default_keystore()``
         lazily at critic time (an unusable keyring means "no key").
+    retry_delays : Sequence[float]
+        Backoff before each retry of a transient ``429`` / ``503`` critic reply.
+    retry_sleep : providers.Sleep or None
+        Awaitable sleep used for that backoff (injectable for tests).
     """
 
     def __init__(
@@ -304,6 +359,8 @@ class SecurityGateUnit(GateUnit):
         api_key: str | None = None,
         timeout_s: float = DEFAULT_CRITIC_TIMEOUT_S,
         keystore: KeyStore | None = None,
+        retry_delays: Sequence[float] = providers.DEFAULT_RETRY_DELAYS,
+        retry_sleep: providers.Sleep | None = None,
     ) -> None:
         self.name = "security-gate"
         self.context_mode = "BLIND"
@@ -312,8 +369,11 @@ class SecurityGateUnit(GateUnit):
         self._api_key = api_key
         self._timeout_s = timeout_s
         self._keystore = keystore
+        self._retry_delays = tuple(retry_delays)
+        self._retry_sleep = retry_sleep
         self._policies: dict[str, SecurityPolicy] = {}
         self._probes = ProbeRunner()
+        self._contracts: dict[str, _FrozenContract] = {}
 
     def bind(self, session_id: str, config: Mapping[str, Any]) -> None:
         """Validate ``config`` and bind it as the session's security policy.
@@ -364,6 +424,7 @@ class SecurityGateUnit(GateUnit):
 
         held = session_labels(event)
         carried = target_labels(policy, event, targets)
+        inputs = ExprInputs(event.action, event.payload, held, identity_origins(event))
         ask: GateVerdict | None = None
         for rule in policy.rules:
             rule_targets: Sequence[str] = targets
@@ -375,7 +436,12 @@ class SecurityGateUnit(GateUnit):
                 rule_carried = target_labels(policy, event, rule_targets)
             if not self._rule_matches(rule, event, path, rule_targets, held, rule_carried):
                 continue
-            verdict = self._rule_verdict(rule, held, rule_carried)
+            failed = False
+            if rule.expr is not None:
+                matched, failed = _evaluate_expr(rule.expr, "rule", rule.id, inputs, rule_carried)
+                if not matched:
+                    continue
+            verdict = self._rule_verdict(rule, held, rule_carried, failed)
             if rule.decision == "DENY":
                 return verdict
             ask = ask or verdict
@@ -393,7 +459,81 @@ class SecurityGateUnit(GateUnit):
             if outcome == "DENY":
                 return verdict
             ask = ask or verdict
+        contract = self._contracts.get(event.session_id)
+        if contract is not None:
+            denied = self._contract_verdict(contract, event, inputs, carried)
+            if denied is not None:
+                return denied
         return ask
+
+    def bind_security_contract(self, session_id: str, contract: SecurityContract) -> None:
+        """Gate 1 (Wave 1): compile and freeze a Security Contract for a session.
+
+        Parameters
+        ----------
+        session_id : str
+            Session whose policy is already bound.
+        contract : SecurityContract
+            Contract drafted for the session; it can only narrow the org policy.
+
+        Raises
+        ------
+        ValueError
+            If the session has no bound policy, already has a contract, or a constraint is
+            not valid CEL. Nothing is bound on error.
+        """
+        if session_id not in self._policies:
+            raise ValueError(f"no security policy bound to session {session_id!r}")
+        if session_id in self._contracts:
+            raise ValueError(f"a security contract is already frozen for session {session_id!r}")
+        constraints = {
+            tool: compile_expr(expr, f"tool_constraints[{tool!r}]")
+            for tool, expr in contract.tool_constraints.items()
+        }
+        self._contracts[session_id] = _FrozenContract(
+            allowed_tools=frozenset(contract.allowed_tools), constraints=constraints
+        )
+
+    def _contract_verdict(
+        self,
+        contract: _FrozenContract,
+        event: GateEvent,
+        inputs: ExprInputs,
+        carried: frozenset[str],
+    ) -> GateVerdict | None:
+        action = event.action
+        if action not in contract.allowed_tools:
+            return self._verdict(
+                "DENY",
+                "deterministic",
+                f"GATE security contract: tool '{action}' is not allowed for this session.",
+                CONTRACT_TOOL_RULE,
+            )
+        expr = contract.constraints.get(action)
+        if expr is None:
+            return None
+        result = expr.evaluate(inputs, carried)
+        if result.error is not None:
+            _LOG.warning(
+                "CEL expr evaluation failed: contract %s (%s); failing closed.",
+                action,
+                result.error,
+            )
+            return self._verdict(
+                "DENY",
+                "deterministic",
+                f"GATE security contract: constraint for '{action}' could not be evaluated; "
+                "failing closed.",
+                CONTRACT_EXPR_RULE,
+            )
+        if not result.matched:
+            return self._verdict(
+                "DENY",
+                "deterministic",
+                f"GATE security contract: constraint for '{action}' is not satisfied.",
+                CONTRACT_EXPR_RULE,
+            )
+        return None
 
     async def check_critic(self, event: GateEvent) -> GateVerdict:
         """Run Wave 2: consult the Blind Critic when ``needs_critic`` says so, failing closed.
@@ -410,7 +550,18 @@ class SecurityGateUnit(GateUnit):
             a critic rejection or any error (logged at ``WARNING`` without secrets).
             Label descriptions are redacted from the critic's reason.
         """
-        if not needs_critic(event.action, session_labels(event)):
+        policy = self._policies.get(event.session_id)
+        routed = (
+            needs_critic(event.action, session_labels(event))
+            if policy is None
+            else needs_critic(
+                event.action,
+                session_labels(event),
+                read_only_tools=policy.read_only_tools,
+                critic_labels=policy.critic_labels,
+            )
+        )
+        if not routed:
             return self._verdict(
                 "ALLOW", "probabilistic", "Tool is not high-risk; Blind Critic not required."
             )
@@ -425,7 +576,6 @@ class SecurityGateUnit(GateUnit):
                 "DENY", "probabilistic", "Invalid GATE_CRITIC_MOCK value; failing closed."
             )
 
-        policy = self._policies.get(event.session_id)
         if policy is None:
             return self._verdict("DENY", "probabilistic", "No security policy bound to session.")
         try:
@@ -477,6 +627,9 @@ class SecurityGateUnit(GateUnit):
             return PostActionLabels()
         path = payload_path(event.payload)
         targets = event_targets(event.payload)
+        inputs = ExprInputs(
+            event.action, event.payload, session_labels(event), identity_origins(event)
+        )
         session: set[str] = set()
         resource: set[str] = set()
 
@@ -489,13 +642,21 @@ class SecurityGateUnit(GateUnit):
         for tagger in policy.taggers:
             if not tagger.matchers:
                 continue
+            tagger_targets: Sequence[str] = targets
+            path_ok = True
             if tagger.exclude_globs:
-                remaining = remaining_targets(event.payload, tagger.exclude_globs)
-                if remaining and any_matches(tagger.matchers, event, path, remaining):
-                    path_ok = path is not None and not is_excluded(path, tagger.exclude_globs)
-                    stamp(tagger.labels, tagger.scopes, path_ok)
-            elif any_matches(tagger.matchers, event, path, targets):
-                stamp(tagger.labels, tagger.scopes)
+                tagger_targets = remaining_targets(event.payload, tagger.exclude_globs)
+                if not tagger_targets:
+                    continue
+                path_ok = path is not None and not is_excluded(path, tagger.exclude_globs)
+            if not any_matches(tagger.matchers, event, path, tagger_targets):
+                continue
+            if tagger.expr is not None:
+                carried = target_labels(policy, event, tagger_targets)
+                matched, _ = _evaluate_expr(tagger.expr, "tagger", tagger.id, inputs, carried)
+                if not matched:
+                    continue
+            stamp(tagger.labels, tagger.scopes, path_ok)
         for probe in policy.probes:
             if probe.stdin_source != "result" or not any_matches(
                 probe.matchers, event, path, targets
@@ -503,7 +664,74 @@ class SecurityGateUnit(GateUnit):
                 continue
             if self._probes.run(event.session_id, probe, event.result) != 0:
                 stamp(probe.labels, probe.scopes)
-        return PostActionLabels(session=frozenset(session), resource=frozenset(resource))
+        if not policy.admission.enabled:
+            return PostActionLabels(session=frozenset(session), resource=frozenset(resource))
+        identities, tier, parents = self._tier_call(policy, event, session | resource, stamp)
+        return PostActionLabels(
+            session=frozenset(session),
+            resource=frozenset(resource),
+            identities=identities,
+            trust_tier=tier,
+            parent_nodes=parents,
+        )
+
+    @staticmethod
+    def _tier_call(
+        policy: SecurityPolicy,
+        event: GateEvent,
+        stamped: set[str],
+        stamp: Callable[[Sequence[str], frozenset[str]], None],
+    ) -> tuple[frozenset[str], TrustTier, frozenset[int]]:
+        """Tier a completed call and pick the digests it indexes (``SPEC.md`` §14.6-§14.7).
+
+        Returns ``(digests, trust_tier, parent_nodes)``. Trusted reads of admitted targets
+        admit their identity values; any other output is indexed as bounded tokens, never
+        admitted; a call without a result indexes nothing.
+        """
+        admission = policy.admission
+        node_tiers = _node_tiers(event)
+        origins: list[str] = []
+        parents: set[int] = set()
+        for values in argument_values(event.payload, admission.free_text_keys).values():
+            for value in values:
+                origin, nodes = _value_origin(event, identity_digest(value), node_tiers)
+                origins.append(origin)
+                parents.update(nodes)
+        untrusted_arg = UNTRUSTED in origins
+        limit = admission.max_tokens_per_node
+        if event.action in admission.read_only_tools:
+            unadmitted_target = any(
+                _value_origin(event, identity_digest(value), node_tiers)[0] not in ADMITTING_TIERS
+                for value in identity_values(
+                    event.payload, admission.key_matcher, admission.free_text_keys
+                )
+            )
+            if unadmitted_target or untrusted_arg or INDIRECT_SOURCE in stamped:
+                stamp((INDIRECT_SOURCE,), frozenset({"session", "resource"}))
+                return (
+                    frozenset(output_digests(event.result, limit)),
+                    "untrusted",
+                    frozenset(parents),
+                )
+            result = event.result
+            if isinstance(result, str):
+                try:
+                    result = json.loads(result)
+                except ValueError:
+                    result = None
+            admitted = frozenset(
+                identity_digest(value)
+                for value in identity_values(
+                    result, admission.key_matcher, admission.free_text_keys
+                )
+            )
+            return admitted, "trusted_read", frozenset(parents)
+        if event.result is None:
+            return frozenset(), "action", frozenset(parents)
+        tier: TrustTier = (
+            "user_named_source" if PROMPT in origins and not untrusted_arg else "untrusted"
+        )
+        return frozenset(output_digests(event.result, limit)), tier, frozenset(parents)
 
     @staticmethod
     def _rule_matches(
@@ -521,9 +749,11 @@ class SecurityGateUnit(GateUnit):
         return any_matches(rule.matchers, event, path, targets)
 
     def _rule_verdict(
-        self, rule: Rule, held: frozenset[str], carried: frozenset[str]
+        self, rule: Rule, held: frozenset[str], carried: frozenset[str], failed: bool = False
     ) -> GateVerdict:
         parts = [f"GATE rule '{rule.id}' ({rule.decision})"]
+        if failed:
+            parts.append("expr could not be evaluated; failing closed")
         if rule.session_has:
             parts.append(f"session holds {', '.join(sorted(rule.session_has & held))}")
         if rule.target_has:
@@ -555,12 +785,10 @@ class SecurityGateUnit(GateUnit):
             settings, system_prompt, _critic_user_message(event, policy)
         )
         if self._http_client is not None:
-            response = await self._http_client.post(
-                url, json=body, headers=headers, timeout=self._timeout_s
-            )
+            response = await self._post(self._http_client, url, body, headers)
         else:
             async with httpx.AsyncClient(timeout=self._timeout_s) as client:
-                response = await client.post(url, json=body, headers=headers)
+                response = await self._post(client, url, body, headers)
         if response.is_error:
             raise CriticHTTPError(
                 settings.provider,
@@ -568,6 +796,23 @@ class SecurityGateUnit(GateUnit):
                 _error_summary(response, settings.api_key),
             )
         return parse_critic_response(response.json(), settings.api_style)
+
+    async def _post(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        body: Mapping[str, Any],
+        headers: Mapping[str, str],
+    ) -> httpx.Response:
+        return await providers.post_with_retry(
+            client,
+            url,
+            json_body=body,
+            headers=headers,
+            timeout=self._timeout_s,
+            retry_delays=self._retry_delays,
+            sleep=self._retry_sleep,
+        )
 
     def _resolve_keystore(self) -> KeyStore | None:
         if self._keystore is not None:
@@ -590,6 +835,34 @@ class SecurityGateUnit(GateUnit):
         )
 
 
+@dataclass(frozen=True, slots=True)
+class _FrozenContract:
+    """A Security Contract compiled by Gate 1 (``SPEC.md`` §12.2)."""
+
+    allowed_tools: frozenset[str]
+    constraints: Mapping[str, CompiledExpr]
+
+
+def _evaluate_expr(
+    expr: CompiledExpr,
+    kind: str,
+    item_id: str,
+    inputs: ExprInputs,
+    carried: frozenset[str],
+) -> tuple[bool, bool]:
+    """Evaluate an item's CEL ``expr``; return ``(matched, failed)`` (``SPEC.md`` §10.4).
+
+    A failure counts as matched and is logged with the item id and error type only.
+    """
+    result = expr.evaluate(inputs, carried)
+    if result.error is None:
+        return result.matched, False
+    _LOG.warning(
+        "CEL expr evaluation failed: %s %s (%s); failing closed.", kind, item_id, result.error
+    )
+    return True, True
+
+
 def _active_labels(event: GateEvent, policy: SecurityPolicy) -> list[dict[str, str]]:
     active = session_labels(event) | target_labels(policy, event, event_targets(event.payload))
     labels: list[dict[str, str]] = []
@@ -610,27 +883,121 @@ def _redact_descriptions(text: str, policy: SecurityPolicy) -> str:
 
 
 def _critic_user_message(event: GateEvent, policy: SecurityPolicy) -> str:
-    """Serialize ONLY the tool call, metadata trace, and active labels.
+    """Serialize ONLY the tool call, metadata trace, active labels and argument lineage.
 
     ``scoped_context`` and ``result`` are never included, and the payload is
-    redacted (``SPEC.md`` §9.5).
+    redacted (``SPEC.md`` §9.5). ``arg_lineage`` holds node summaries only (§14.10).
     """
-    return json.dumps(
-        {
-            "tool": event.action,
-            "actor": event.actor,
-            "payload": redact_payload(event.payload),
-            "active_labels": _active_labels(event, policy),
-            "provenance_trace": [
-                {
-                    "action": entry.action,
-                    "target_summary": entry.target_summary,
-                    "taint_flags": list(entry.taint_flags),
-                    "resource_labels": list(entry.resource_labels),
-                }
-                for entry in event.provenance_trace
-            ],
-        },
-        default=str,
-        sort_keys=True,
-    )
+    message: dict[str, Any] = {
+        "tool": event.action,
+        "actor": event.actor,
+        "payload": redact_payload(event.payload),
+        "active_labels": _active_labels(event, policy),
+        "provenance_trace": [
+            {
+                "action": entry.action,
+                "target_summary": entry.target_summary,
+                "taint_flags": list(entry.taint_flags),
+                "resource_labels": list(entry.resource_labels),
+            }
+            for entry in event.provenance_trace
+        ],
+    }
+    if policy.admission.enabled and policy.include_arg_lineage:
+        lineage = _arg_lineage(event, policy)
+        if lineage:
+            message["arg_lineage"] = lineage
+    return json.dumps(message, default=str, sort_keys=True)
+
+
+# --------------------------------------------------------------------------- provenance DAG
+
+
+def _node_tiers(event: GateEvent) -> dict[int, str]:
+    """Return ``node_id -> trust tier`` for node 0 (the prompt) and every tiered ledger node."""
+    tiers: dict[int, str] = {PROMPT_NODE: PROMPT}
+    for entry in event.provenance_trace:
+        if entry.node_id is not None and entry.trust_tier is not None:
+            tiers[entry.node_id] = entry.trust_tier
+    return tiers
+
+
+def _value_origin(
+    event: GateEvent, digest: str, node_tiers: Mapping[int, str]
+) -> tuple[str, tuple[int, ...]]:
+    """Return a digest's highest-trust tier and its producing nodes at that tier."""
+    nodes = event.identity_nodes.get(digest)
+    if nodes is None:
+        # Legacy events carry only ``admitted_identities``: treat those as prompt-origin.
+        return (PROMPT, ()) if digest in event.admitted_identities else (UNSEEN, ())
+    best = best_tier(node_tiers[n] for n in nodes if n in node_tiers and node_tiers[n] != ACTION)
+    return best, tuple(n for n in nodes if node_tiers.get(n) == best)
+
+
+class _LazyOrigins(Mapping[str, str]):
+    """``digest -> highest-trust tier``, resolved only for the digests actually looked up.
+
+    Wave 1 checks a handful of payload values, so resolving the whole index per event would
+    waste time proportional to everything the session has read.
+    """
+
+    def __init__(self, event: GateEvent) -> None:
+        self._event = event
+        self._node_tiers = _node_tiers(event)
+        self._cache: dict[str, str] = {}
+
+    def __getitem__(self, digest: str) -> str:
+        if digest not in self._cache:
+            self._cache[digest] = _value_origin(self._event, digest, self._node_tiers)[0]
+        tier = self._cache[digest]
+        if tier == UNSEEN:
+            raise KeyError(digest)
+        return tier
+
+    def __iter__(self) -> Iterator[str]:
+        return iter({*self._event.identity_nodes, *self._event.admitted_identities})
+
+    def __len__(self) -> int:
+        return len({*self._event.identity_nodes, *self._event.admitted_identities})
+
+
+def identity_origins(event: GateEvent) -> Mapping[str, str]:
+    """Return the highest-trust tier of the digests the event's session has indexed.
+
+    Parameters
+    ----------
+    event : GateEvent
+        Event carrying ``identity_nodes`` / ``admitted_identities`` and the ledger.
+
+    Returns
+    -------
+    Mapping[str, str]
+        Lazy ``digest -> tier`` for ``admitted()`` and ``arg_origin()``
+        (``SPEC.md`` §14.8-§14.9); unseen digests are absent.
+    """
+    return _LazyOrigins(event)
+
+
+def _arg_lineage(event: GateEvent, policy: SecurityPolicy) -> dict[str, list[str]]:
+    """Map payload keys to sorted summaries of the nodes their values came from (§14.10)."""
+    entries = {e.node_id: e for e in event.provenance_trace if e.node_id is not None}
+    lineage: dict[str, list[str]] = {}
+    for key, values in argument_values(event.payload, policy.admission.free_text_keys).items():
+        nodes: set[int] = set()
+        for value in values:
+            nodes.update(event.identity_nodes.get(identity_digest(value), ()))
+        summaries = [_node_summary(n, entries) for n in sorted(nodes)[:_MAX_LINEAGE_NODES]]
+        if summaries:
+            lineage[key] = summaries
+    return lineage
+
+
+def _node_summary(node_id: int, entries: Mapping[int, ProvenanceEntry]) -> str:
+    if node_id == PROMPT_NODE:
+        return "node#0:user_prompt (prompt)"
+    entry = entries.get(node_id)
+    if entry is None:
+        return f"node#{node_id}:unknown (unseen)"
+    labels = sorted(set(entry.taint_flags) | set(entry.resource_labels))
+    suffix = f" [{', '.join(labels)}]" if labels else ""
+    return f"node#{node_id}:{entry.action} ({entry.trust_tier or UNSEEN}){suffix}"

@@ -728,3 +728,100 @@ async def test_api_key_argument_beats_everything(
     await _critic(unit)
 
     assert transport.requests[0].headers["x-api-key"] == "arg-key"
+
+
+# --------------------------------------------------------------------------- transient retries
+
+
+def _sequence(*statuses: int) -> Callable[[httpx.Request], httpx.Response]:
+    """Answer successive requests with ``statuses``; a 200 carries an ``ALLOW`` reply."""
+    remaining = list(statuses)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        status = remaining.pop(0)
+        if status == 200:
+            return httpx.Response(200, json=_openai_reply("ALLOW"))
+        return httpx.Response(status, json={"error": {"message": "transient"}})
+
+    return handler
+
+
+class _Sleeps:
+    """Injected sleep that records the requested backoff delays without waiting."""
+
+    def __init__(self) -> None:
+        self.delays: list[float] = []
+
+    async def __call__(self, seconds: float) -> None:
+        self.delays.append(seconds)
+
+
+def _retrying_unit(
+    handler: Callable[[httpx.Request], httpx.Response], sleeps: _Sleeps
+) -> tuple[SecurityGateUnit, RecordingTransport]:
+    transport = RecordingTransport(handler)
+    unit = SecurityGateUnit(
+        policy_version="0.2.3",
+        http_client=httpx.AsyncClient(transport=transport),
+        api_key=KEY,
+        retry_sleep=sleeps,
+    )
+    unit.bind(SESSION, _policy())
+    return unit, transport
+
+
+@pytest.mark.asyncio
+async def test_transient_503_is_retried_then_succeeds() -> None:
+    """Retry a ``503`` with backoff; a later ``200`` decides the verdict."""
+    sleeps = _Sleeps()
+    unit, transport = _retrying_unit(_sequence(503, 200), sleeps)
+
+    verdict = await _critic(unit)
+
+    assert verdict.decision == "ALLOW"
+    assert len(transport.requests) == 2
+    assert sleeps.delays == [0.4]
+    assert _providers().RETRY_STATUSES == frozenset({429, 503})
+    assert _providers().DEFAULT_RETRY_DELAYS == (0.4, 1.2)
+
+
+@pytest.mark.asyncio
+async def test_persistent_503_still_fails_closed() -> None:
+    """Fail closed after 3 attempts: critic ``DENY`` and Architect ``ContractDraftError``."""
+    sleeps = _Sleeps()
+    unit, transport = _retrying_unit(_sequence(503, 503, 503), sleeps)
+
+    verdict = await _critic(unit)
+
+    assert (verdict.decision, verdict.stage) == ("DENY", "probabilistic")
+    assert "HTTP 503" in verdict.reason
+    assert len(transport.requests) == 3
+    assert sleeps.delays == [0.4, 1.2]
+
+    architect = importlib.import_module("gate.architect")
+    draft_transport = RecordingTransport(_sequence(503, 503, 503))
+    draft_sleeps = _Sleeps()
+    with pytest.raises(architect.ContractDraftError):
+        await architect.draft_security_contract(
+            "list my files",
+            ["list_files"],
+            http_client=httpx.AsyncClient(transport=draft_transport),
+            api_key=KEY,
+            retry_sleep=draft_sleeps,
+        )
+    assert len(draft_transport.requests) == 3
+    assert draft_sleeps.delays == [0.4, 1.2]
+
+
+@pytest.mark.asyncio
+async def test_permanent_errors_are_not_retried() -> None:
+    """Never retry ``400``/``401``/``402``/``403``/``404``: fail closed on the first reply."""
+    for status in (400, 401, 402, 403, 404):
+        sleeps = _Sleeps()
+        unit, transport = _retrying_unit(_sequence(status, 200), sleeps)
+
+        verdict = await _critic(unit)
+
+        assert verdict.decision == "DENY", status
+        assert len(transport.requests) == 1, status
+        assert sleeps.delays == [], status

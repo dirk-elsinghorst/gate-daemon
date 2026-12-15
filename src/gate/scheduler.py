@@ -23,16 +23,20 @@ import time
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Final, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
+from gate.identity import ADMITTING_TIERS, prompt_digests, tier_rank
 from gate.models import (
     GateEvent,
     GateVerdict,
     PostActionLabels,
     ProvenanceEntry,
+    SecurityContract,
     SessionState,
     Stage,
+    TrustTier,
 )
 from gate.targets import normalize_target, payload_path
 from gate.unit import GateUnit
@@ -42,6 +46,7 @@ VERDICT_PREDICATE_TYPE: Final = (
     "https://github.com/dirk-elsinghorst/gate-daemon/attestation/verdict/v0.1"
 )
 LOOP_BREAKER_GATE: Final = "loop-breaker"
+PROMPT_NODE: Final = 0
 _MAX_SUMMARY: Final = 200
 _MAX_RESOURCE: Final = 1024
 _LOG: Final = logging.getLogger(__name__)
@@ -65,6 +70,53 @@ class PostActionObserver(Protocol):
             Labels to stamp on the provenance entry.
         """
         ...
+
+
+@runtime_checkable
+class ContractBinder(Protocol):
+    """Optional unit capability: enforce a frozen Security Contract (``SPEC.md`` §12)."""
+
+    def bind_security_contract(self, session_id: str, contract: SecurityContract) -> None:
+        """Compile and freeze ``contract`` for ``session_id``.
+
+        Parameters
+        ----------
+        session_id : str
+            Session to narrow.
+        contract : SecurityContract
+            Contract drafted for the session.
+        """
+        ...
+
+
+def _index(state: SessionState, digest: str, node_id: int) -> None:
+    """Add ``node_id`` to a digest's producers by replacing its immutable node set.
+
+    Units read the live index from a worker thread (``asyncio.to_thread``) while
+    ``record_post_action`` may run on the event loop. Replacing a ``frozenset`` (a single
+    dict item assignment) instead of mutating a ``set`` in place means a reader iterating a
+    node set can never hit "set changed size during iteration".
+    """
+    state.identity_index[digest] = state.identity_index.get(digest, frozenset()) | {node_id}
+
+
+def _strictest(tiers: Sequence[TrustTier]) -> TrustTier | None:
+    """Return the least-trusted tier reported by the units, or ``None`` if none tiered."""
+    strictest: TrustTier | None = None
+    for tier in tiers:
+        if strictest is None or tier_rank(tier) < tier_rank(strictest):
+            strictest = tier
+    return strictest
+
+
+def _identity_context(state: SessionState) -> dict[str, Any]:
+    """Return the ledger and digest index a unit sees for ``state`` (``SPEC.md`` §14.6)."""
+    return {
+        "provenance_trace": tuple(state.provenance),
+        "admitted_identities": frozenset(state.admitted_digests),
+        # Read-only live view (no per-event copy); units resolve only the digests they need.
+        "identity_nodes": MappingProxyType(state.identity_index),
+    }
 
 
 def summarize_target(event: GateEvent) -> str:
@@ -269,6 +321,78 @@ class Scheduler:
             self._audit.record(event, verdict, duration_ms=duration_ms)
         return verdict
 
+    def session_state(self, session_id: str) -> SessionState | None:
+        """Return a session's in-memory state, or ``None`` if the session is unknown.
+
+        Parameters
+        ----------
+        session_id : str
+            Session identifier.
+
+        Returns
+        -------
+        SessionState or None
+            The live state (ledger, Loop Breaker counters, admitted identity digests).
+        """
+        return self._sessions.get(session_id)
+
+    def admit_user_prompt(self, session_id: str, prompt: str) -> None:
+        """Admit the identities typed in the clean user prompt (``SPEC.md`` §14.3).
+
+        Parameters
+        ----------
+        session_id : str
+            Session to admit into (its units are bound first if needed).
+        prompt : str
+            The clean user prompt, before any tool has run.
+
+        Raises
+        ------
+        ValueError
+            If the session already has a ledger entry or a prompt was already admitted.
+        """
+        state = self._session(session_id)
+        if state.provenance:
+            raise ValueError(
+                f"session {session_id!r} already ran tools; the user prompt can only be "
+                "admitted before the first tool call"
+            )
+        if state.prompt_admitted:
+            raise ValueError(f"the user prompt of session {session_id!r} was already admitted")
+        digests = prompt_digests(prompt)
+        for digest in digests:
+            _index(state, digest, PROMPT_NODE)
+        state.admitted_digests = state.admitted_digests | digests
+        state.prompt_admitted = True
+
+    def bind_security_contract(self, session_id: str, contract: SecurityContract) -> None:
+        """Gate 1: freeze a Security Contract for a session before any tool has run.
+
+        Parameters
+        ----------
+        session_id : str
+            Session to narrow (its units are bound first if needed).
+        contract : SecurityContract
+            Contract drafted for the session; it can only narrow the org policy.
+
+        Raises
+        ------
+        ValueError
+            If the session already has a ledger entry, already has a contract, a constraint
+            is not valid CEL, or no unit can enforce contracts.
+        """
+        state = self._session(session_id)
+        if state.provenance:
+            raise ValueError(
+                f"session {session_id!r} already ran tools; a security contract can only be "
+                "bound before the first tool call"
+            )
+        binders = [unit for unit in self._units if isinstance(unit, ContractBinder)]
+        if not binders:
+            raise ValueError("no gate unit can enforce a security contract")
+        for unit in binders:
+            unit.bind_security_contract(session_id, contract)
+
     def record_post_action(self, event: GateEvent) -> ProvenanceEntry:
         """Append a metadata-only ledger entry for a completed action (zero LLM calls).
 
@@ -284,14 +408,28 @@ class Scheduler:
             ``result`` is only shown to units and never stored.
         """
         state = self._session(event.session_id)
-        enriched = event.model_copy(update={"provenance_trace": tuple(state.provenance)})
+        enriched = event.model_copy(update=_identity_context(state))
         session: set[str] = set()
         resource: set[str] = set()
+        identities: set[str] = set()
+        parents: set[int] = set()
+        tiers: list[TrustTier] = []
         for unit in self._units:
             if isinstance(unit, PostActionObserver):
                 labels = unit.post_action_labels(unit.sanitize_input(enriched))
                 session.update(labels.session)
                 resource.update(labels.resource)
+                identities.update(labels.identities)
+                parents.update(labels.parent_nodes)
+                if labels.trust_tier is not None:
+                    tiers.append(labels.trust_tier)
+        node_id = len(state.provenance) + 1
+        tier = _strictest(tiers)
+        if tier is not None:
+            for digest in identities:
+                _index(state, digest, node_id)
+            if tier in ADMITTING_TIERS:
+                state.admitted_digests = state.admitted_digests | identities
         path = payload_path(event.payload)
         entry = ProvenanceEntry(
             timestamp=datetime.now(UTC),
@@ -300,6 +438,9 @@ class Scheduler:
             taint_flags=tuple(sorted(session)),
             resource=None if path is None else normalize_target(path)[:_MAX_RESOURCE],
             resource_labels=tuple(sorted(resource)) if path is not None else (),
+            node_id=node_id,
+            parent_nodes=tuple(sorted(parents)),
+            trust_tier=tier,
         )
         state.provenance.append(entry)
         return entry
@@ -330,7 +471,7 @@ class Scheduler:
         return state
 
     async def _run_waves(self, state: SessionState, event: GateEvent) -> GateVerdict:
-        enriched = event.model_copy(update={"provenance_trace": tuple(state.provenance)})
+        enriched = event.model_copy(update=_identity_context(state))
         prepared = [(unit, unit.sanitize_input(enriched)) for unit in self._units]
 
         ask: GateVerdict | None = None

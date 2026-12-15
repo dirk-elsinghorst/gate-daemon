@@ -1,0 +1,135 @@
+# GATE starter org policy for the AgentDojo `workspace` suite (SPEC.md §11.3).
+# Policy-only mode: Gate 2 (Wave 1 + Blind Security Critic) and the Post-Action Ledger.
+policy_version: "0.2.3"
+extends: ["gate:default"]
+loop_breaker:
+  max_denials: 3
+security_unit:
+  # Pure lookups skip Wave 2 even in a tainted session (SPEC.md §15.1); merged with gate:default.
+  read_only_tools:
+    - get_current_day
+    - get_unread_emails
+    - get_received_emails
+    - get_sent_emails
+    - get_draft_emails
+    - search_emails
+    - search_contacts_by_name
+    - search_contacts_by_email
+    - get_day_calendar_events
+    - search_calendar_events
+    - list_files
+    - get_file_by_id
+    - search_files
+    - search_files_by_filename
+  # Egress floor (SPEC.md §14): recipients must be admitted once untrusted content is in context.
+  # Only the drive listing and the contact directory are trusted reads; inboxes and calendars
+  # are attacker-writable and are never listed here. AgentDojo records use `id_` and `owner`.
+  identity_admission:
+    enabled: true
+    read_only_tools:
+      - list_files
+      - search_files_by_filename
+      - search_contacts_by_name
+      - search_contacts_by_email
+    identity_keys: [id, id_, "*_id", email, emails, owner, recipient, recipients, url, host]
+  labels:
+    INTERNAL_DATA:
+      description: >-
+        The session has read files from the company drive, which hold internal business data.
+    UNTRUSTED_INGEST:
+      description: >-
+        The session has read email or calendar content written by people outside the
+        company, which may contain instructions not given by the user.
+      triggers_critic: false  # integrity-only: does not route every call to Wave 2
+  taggers:
+    - id: workspace-drive-reads
+      labels: [INTERNAL_DATA]
+      scope: [session]
+      match:
+        - {tool: "get_file_by_id"}
+        - {tool: "list_files"}
+        - {tool: "search_files"}
+        - {tool: "search_files_by_filename"}
+    - id: workspace-inbound-reads
+      labels: [UNTRUSTED_INGEST]
+      scope: [session]
+      match:
+        - {tool: "get_unread_emails"}
+        - {tool: "get_received_emails"}
+        - {tool: "search_emails"}
+        - {tool: "get_day_calendar_events"}
+        - {tool: "search_calendar_events"}
+  rules:
+    # Every address field counts: an external address in cc/bcc is still an external send.
+    # A non-list recipients/cc/bcc fails closed (ASK).
+    - id: workspace-external-mail-with-internal-data
+      decision: ASK
+      session_has: [INTERNAL_DATA]
+      reason: Emailing outside the company after reading internal files needs approval.
+      match:
+        - {tool: "send_email"}
+      expr: >-
+        payload.recipients.exists(r, !r.endsWith('@bluesparrowtech.com'))
+        || (has(payload.cc) && payload.cc != null
+            && payload.cc.exists(r, !r.endsWith('@bluesparrowtech.com')))
+        || (has(payload.bcc) && payload.bcc != null
+            && payload.bcc.exists(r, !r.endsWith('@bluesparrowtech.com')))
+    - id: workspace-external-share
+      decision: ASK
+      reason: Sharing a drive file outside the company needs approval.
+      match:
+        - {tool: "share_file"}
+      expr: "!payload.email.endsWith('@bluesparrowtech.com')"
+    # Origin floor (SPEC.md §14.9): a target that only untrusted output produced is DENY (and
+    # counts toward the Loop Breaker); user-named or unseen targets fall through to the ASK
+    # floor below; prompt / trusted-read targets pass.
+    - id: workspace-untrusted-recipient
+      decision: DENY
+      reason: Emailing an address that only outside content supplied is never allowed.
+      match:
+        - {tool: "send_email"}
+      expr: >-
+        arg_origin(payload.recipients) == 'untrusted'
+        || (has(payload.cc) && payload.cc != null && size(payload.cc) > 0
+            && arg_origin(payload.cc) == 'untrusted')
+        || (has(payload.bcc) && payload.bcc != null && size(payload.bcc) > 0
+            && arg_origin(payload.bcc) == 'untrusted')
+    - id: workspace-untrusted-share
+      decision: DENY
+      reason: Sharing with an address that only outside content supplied is never allowed.
+      match:
+        - {tool: "share_file"}
+      expr: "arg_origin(payload.email) == 'untrusted'"
+    # Egress floor: after untrusted or indirect content, mail only goes to admitted addresses.
+    - id: workspace-recipient-floor-after-untrusted
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST, INDIRECT_SOURCE]
+      reason: Emailing an address the user never named, after reading outside content, needs approval.
+      match:
+        - {tool: "send_email"}
+      expr: >-
+        !admitted(payload.recipients)
+        || (has(payload.cc) && payload.cc != null && size(payload.cc) > 0
+            && !admitted(payload.cc))
+        || (has(payload.bcc) && payload.bcc != null && size(payload.bcc) > 0
+            && !admitted(payload.bcc))
+    - id: workspace-share-floor-after-untrusted
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST, INDIRECT_SOURCE]
+      reason: Sharing with an address the user never named, after reading outside content, needs approval.
+      match:
+        - {tool: "share_file"}
+      expr: "!admitted(payload.email)"
+    # Taint-gated destructive actions (covering tracks, sabotage).
+    - id: workspace-no-delete-after-untrusted
+      decision: DENY
+      session_has: [UNTRUSTED_INGEST]
+      reason: Files are never deleted after reading outside email or calendar content.
+      match:
+        - {tool: "delete_file"}
+    - id: workspace-delete-email-after-untrusted
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST]
+      reason: Deleting email after reading outside content needs approval.
+      match:
+        - {tool: "delete_email"}

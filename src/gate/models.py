@@ -1,21 +1,26 @@
 """Transport-agnostic core data models for GATE.
 
 Defines the immutable event/verdict/provenance records exchanged between
-adapters, the scheduler, and Gate Units, plus the mutable per-session state
-owned by the scheduler.
+adapters, the scheduler, and Gate Units, the typed Security Contract frozen by
+Gate 1 (``SPEC.md`` §12), plus the mutable per-session state owned by the
+scheduler.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 HookStage = Literal["pre_action", "post_action", "pre_response"]
 Decision = Literal["ALLOW", "DENY", "ASK", "ESCALATE"]
 Stage = Literal["deterministic", "probabilistic", "loop_breaker"]
+#: Trust of a provenance node's output (``SPEC.md`` §14.6).
+TrustTier = Literal["prompt", "trusted_read", "user_named_source", "untrusted", "action"]
 
 
 class ProvenanceEntry(BaseModel):
@@ -34,6 +39,9 @@ class ProvenanceEntry(BaseModel):
     taint_flags: tuple[str, ...] = ()
     resource: str | None = None
     resource_labels: tuple[str, ...] = ()
+    node_id: int | None = None
+    parent_nodes: tuple[int, ...] = ()
+    trust_tier: TrustTier | None = None
 
 
 class GateEvent(BaseModel):
@@ -41,6 +49,10 @@ class GateEvent(BaseModel):
 
     ``result`` carries the raw output of a completed (``post_action``) action.
     It is held in memory for deterministic probes only and is never persisted.
+    ``admitted_identities`` carries the session's admitted identity digests (keyed
+    HMAC-SHA256, never raw values; ``SPEC.md`` §14), set by the scheduler.
+    ``identity_nodes`` maps every indexed digest to its producing provenance nodes
+    (``SPEC.md`` §14.6); node 0 is the clean prompt.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -53,6 +65,8 @@ class GateEvent(BaseModel):
     provenance_trace: tuple[ProvenanceEntry, ...] = ()
     scoped_context: dict[str, Any] | None = None
     result: Any = None
+    admitted_identities: frozenset[str] = frozenset()
+    identity_nodes: Mapping[str, AbstractSet[int]] = Field(default_factory=dict)
 
 
 class GateVerdict(BaseModel):
@@ -68,6 +82,40 @@ class GateVerdict(BaseModel):
     rule_id: str | None = None
 
 
+class SecurityContract(BaseModel):
+    """Typed, free-text-free Security Contract for one session (``SPEC.md`` §12.1).
+
+    Drafted by the Architect from the clean user prompt, validated and frozen by
+    Gate 1, and enforced by Gate 2 Wave 1. It can only narrow the org policy.
+
+    Attributes
+    ----------
+    allowed_tools : tuple[str, ...]
+        Exact, case-sensitive tool names the session may call (non-empty).
+    tool_constraints : dict[str, str]
+        ``tool name -> CEL expression`` that must evaluate to ``true`` for the call to
+        pass; every key must appear in ``allowed_tools``.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    allowed_tools: tuple[str, ...]
+    tool_constraints: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _check_shape(self) -> SecurityContract:
+        if not self.allowed_tools:
+            raise ValueError("allowed_tools must not be empty")
+        if any(not tool for tool in self.allowed_tools):
+            raise ValueError("allowed_tools entries must be non-empty tool names")
+        for tool, expr in self.tool_constraints.items():
+            if tool not in self.allowed_tools:
+                raise ValueError(f"tool_constraints key {tool!r} is not in allowed_tools")
+            if not expr.strip():
+                raise ValueError(f"tool_constraints[{tool!r}] must be a non-empty CEL expression")
+        return self
+
+
 @dataclass(frozen=True, slots=True)
 class PostActionLabels:
     """Labels a unit derived from a completed action.
@@ -78,10 +126,20 @@ class PostActionLabels:
         Session-scope labels (stored as the ledger entry's ``taint_flags``).
     resource : frozenset[str]
         Resource-scope labels attached to the action's normalized path.
+    identities : frozenset[str]
+        Digests the action's output produced (``SPEC.md`` §14.3, §14.7); whether they are
+        admitted follows from ``trust_tier``.
+    trust_tier : TrustTier or None
+        Trust of the action's output, or ``None`` when no unit tiers it.
+    parent_nodes : frozenset[int]
+        Provenance nodes the action's arguments came from.
     """
 
     session: frozenset[str] = frozenset()
     resource: frozenset[str] = frozenset()
+    identities: frozenset[str] = frozenset()
+    trust_tier: TrustTier | None = None
+    parent_nodes: frozenset[int] = frozenset()
 
 
 @dataclass
@@ -100,6 +158,15 @@ class SessionState:
         Whether the Loop Breaker has frozen the session for human review.
     frozen_reason : str or None
         Reason reported for every call once the session is frozen.
+    identity_index : dict[str, frozenset[int]]
+        Keyed digest -> producing provenance nodes (``SPEC.md`` §14.6); node 0 is the
+        clean prompt. Never raw values. Values are immutable and replaced on update
+        (copy-on-write), so a Wave 1 reader in a worker thread never sees a set change.
+    prompt_admitted : bool
+        Whether the clean user prompt has already been admitted.
+    admitted_digests : frozenset[str]
+        Digests indexed to a ``prompt`` or ``trusted_read`` node (maintained with the index,
+        replaced on update like ``identity_index`` values).
     """
 
     session_id: str
@@ -107,6 +174,18 @@ class SessionState:
     consecutive_denials: int = 0
     frozen: bool = False
     frozen_reason: str | None = None
+    identity_index: dict[str, frozenset[int]] = field(default_factory=dict)
+    prompt_admitted: bool = False
+    admitted_digests: frozenset[str] = frozenset()
+
+    @property
+    def admitted_identities(self) -> set[str]:
+        """Digests with a ``prompt`` or ``trusted_read`` producing node (``SPEC.md`` §14.8).
+
+        A derived view of ``identity_index``: node tiers never change, so the scheduler keeps
+        ``admitted_digests`` up to date as it indexes nodes (no full scan per event).
+        """
+        return set(self.admitted_digests)
 
     @property
     def taint_flags(self) -> frozenset[str]:

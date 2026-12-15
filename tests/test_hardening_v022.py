@@ -95,6 +95,7 @@ def _unit(
         policy_version="0.2.2",
         http_client=httpx.AsyncClient(transport=transport),
         api_key=api_key,
+        retry_delays=(0.0, 0.0),
     )
     unit.bind(SESSION, policy)
     return unit, transport
@@ -167,7 +168,7 @@ async def test_critic_http_status_is_logged_without_key(
 
     assert verdict.decision == "DENY"
     assert verdict.stage == "probabilistic"
-    assert len(transport.requests) == 1
+    assert len(transport.requests) == (3 if code == 429 else 1)  # 429 is retried (§8.4)
     records = [r for r in caplog.records if r.name.startswith("gate")]
     assert records, "expected a gate.* log record for the critic HTTP error"
     assert all(r.levelno >= logging.WARNING for r in records)

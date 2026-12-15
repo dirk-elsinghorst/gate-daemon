@@ -11,6 +11,7 @@ from tests.helpers import InMemoryKeyStore
 # Every environment variable that can steer the daemon, the critic, or the CLI.
 _GATE_ENV = (
     "GATE_CRITIC_MOCK",
+    "GATE_ARCHITECT_MOCK",
     "GATE_POLICY_SHA256",
     "GATE_CONFIG",
     "GATE_CRITIC_PROVIDER",
@@ -28,6 +29,20 @@ def pytest_configure(config: pytest.Config) -> None:
         "real_keyring: keep the real gate.credentials.default_keystore (the test must stub "
         "the `keyring` package itself)",
     )
+
+
+@pytest.fixture(autouse=True)
+def _instant_retry_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the LLM retry backoff instant; tests that inject their own sleep are unaffected."""
+    try:
+        providers = importlib.import_module("gate.providers")
+    except ModuleNotFoundError:
+        return
+
+    async def no_sleep(seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(providers, "default_sleep", no_sleep)
 
 
 @pytest.fixture(autouse=True)

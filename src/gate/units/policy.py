@@ -1,21 +1,32 @@
 """Validated ``security_unit`` policy: labels, taggers, rules, and probes.
 
-See ``SPEC.md`` §7.2-§7.6 and §8.1-§8.2 (v0.2.1 exclusions and reserved preset
-ids). Parsing is strict: unknown keys, removed v0.1 keys, undeclared labels,
-reserved ``gate.`` ids, and duplicate ids all raise ``ValueError`` so that a
-malformed policy fails loudly instead of silently weakening enforcement.
+See ``SPEC.md`` §7.2-§7.6, §8.1-§8.2 (v0.2.1 exclusions and reserved preset
+ids) and §10 (v0.2.3 CEL ``expr`` conditions, compiled here at bind time).
+Parsing is strict: unknown keys, removed v0.1 keys, undeclared labels,
+reserved ``gate.`` ids, duplicate ids, and invalid expressions all raise
+``ValueError`` so that a malformed policy fails loudly instead of silently
+weakening enforcement.
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Final, Literal, TypeVar
 
+from gate.identity import (
+    DEFAULT_IDENTITY_KEYS,
+    FREE_TEXT_KEYS,
+    INDIRECT_SOURCE,
+    INDIRECT_SOURCE_DESCRIPTION,
+    KeyMatcher,
+    compile_key_patterns,
+)
 from gate.models import GateEvent
 from gate.presets import RESERVED_ID_PREFIX, preset_item
 from gate.targets import compile_glob, glob_matches
+from gate.units.expressions import CompiledExpr, compile_expr
 
 RuleDecision = Literal["ASK", "DENY"]
 ProbeAction = Literal["ASK", "DENY", "TAG"]
@@ -38,15 +49,34 @@ _SECTION_KEYS: Final = frozenset(
         "taggers",
         "rules",
         "probes",
+        "identity_admission",
+        "read_only_tools",
+        "include_arg_lineage",
     }
 )
-_LABEL_KEYS: Final = frozenset({"description"})
+_ADMISSION_KEYS: Final = frozenset(
+    {"enabled", "read_only_tools", "identity_keys", "free_text_keys", "max_tokens_per_node"}
+)
+DEFAULT_MAX_TOKENS_PER_NODE: Final = 512
+MAX_TOKENS_PER_NODE_LIMIT: Final = 4096
+_LABEL_KEYS: Final = frozenset({"description", "triggers_critic"})
+#: Fallback read-only tools when a policy sets no ``read_only_tools`` (``SPEC.md`` §15.1).
+DEFAULT_READ_ONLY_TOOLS: Final = frozenset({"Read", "Grep", "Glob", "LS"})
 _MATCHER_KEYS: Final = frozenset({"tool", "path_regex", "cmd_regex", "target_glob"})
 _TAGGER_KEYS: Final = frozenset(
-    {"id", "labels", "scope", "match", "resource_glob", "exclude_target_glob"}
+    {"id", "labels", "scope", "match", "resource_glob", "exclude_target_glob", "expr"}
 )
 _RULE_KEYS: Final = frozenset(
-    {"id", "decision", "match", "session_has", "target_has", "reason", "exclude_target_glob"}
+    {
+        "id",
+        "decision",
+        "match",
+        "session_has",
+        "target_has",
+        "reason",
+        "exclude_target_glob",
+        "expr",
+    }
 )
 _PROBE_KEYS: Final = frozenset(
     {
@@ -160,6 +190,8 @@ class Tagger:
         Static resource globs; empty for dynamic taggers.
     exclude_globs : tuple[re.Pattern[str], ...]
         Anchored ``exclude_target_glob`` patterns (v0.2.1); empty if none.
+    expr : CompiledExpr or None
+        Optional CEL condition (v0.2.3, dynamic taggers only).
     """
 
     id: str
@@ -168,6 +200,7 @@ class Tagger:
     matchers: tuple[Matcher, ...] = ()
     resource_globs: tuple[re.Pattern[str], ...] = ()
     exclude_globs: tuple[re.Pattern[str], ...] = ()
+    expr: CompiledExpr | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,6 +223,8 @@ class Rule:
         Optional author-provided explanation.
     exclude_globs : tuple[re.Pattern[str], ...]
         Anchored ``exclude_target_glob`` patterns (v0.2.1); empty if none.
+    expr : CompiledExpr or None
+        Optional CEL condition evaluated after every other condition (v0.2.3).
     """
 
     id: str
@@ -199,6 +234,7 @@ class Rule:
     target_has: frozenset[str] = frozenset()
     reason: str | None = None
     exclude_globs: tuple[re.Pattern[str], ...] = ()
+    expr: CompiledExpr | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,6 +275,37 @@ class Probe:
 
 
 @dataclass(frozen=True, slots=True)
+class IdentityAdmission:
+    """Egress-floor configuration (``security_unit.identity_admission``, ``SPEC.md`` §14.1).
+
+    Attributes
+    ----------
+    enabled : bool
+        Whether identities are admitted and ``INDIRECT_SOURCE`` is stamped.
+    read_only_tools : frozenset[str]
+        Exact names of tools whose results are authoritative records.
+    identity_keys : tuple[str, ...]
+        Key-name patterns whose values are identities.
+    key_matcher : KeyMatcher
+        Compiled, case-insensitive matcher for ``identity_keys``.
+    free_text_keys : frozenset[str]
+        Lower-case keys whose subtrees are never identities: the built-in set plus any
+        configured extras (``SPEC.md`` §14.11).
+    max_tokens_per_node : int
+        Cap on digests indexed per untrusted / user-named output (``SPEC.md`` §14.7).
+    """
+
+    enabled: bool = False
+    read_only_tools: frozenset[str] = frozenset()
+    identity_keys: tuple[str, ...] = DEFAULT_IDENTITY_KEYS
+    key_matcher: KeyMatcher = field(
+        default=compile_key_patterns(DEFAULT_IDENTITY_KEYS), compare=False, repr=False
+    )
+    free_text_keys: frozenset[str] = FREE_TEXT_KEYS
+    max_tokens_per_node: int = DEFAULT_MAX_TOKENS_PER_NODE
+
+
+@dataclass(frozen=True, slots=True)
 class SecurityPolicy:
     """Validated ``security_unit`` policy bound to a session.
 
@@ -260,6 +327,14 @@ class SecurityPolicy:
     critic_prompt : str or None
         Policy-supplied Blind Critic system prompt that replaces the built-in one, or
         ``None`` (``SPEC.md`` §9.6).
+    admission : IdentityAdmission
+        Egress-floor configuration (``SPEC.md`` §14); disabled by default.
+    read_only_tools : frozenset[str]
+        Side-effect-free tools that skip Wave 2 in a tainted session (``SPEC.md`` §15.1).
+    quiet_labels : frozenset[str]
+        Labels declared with ``triggers_critic: false`` (``SPEC.md`` §15.2).
+    include_arg_lineage : bool
+        Whether the Wave 2 critic input carries ``arg_lineage`` (``SPEC.md`` §14.10).
     """
 
     critic_model: str | None
@@ -269,6 +344,15 @@ class SecurityPolicy:
     rules: tuple[Rule, ...]
     probes: tuple[Probe, ...]
     critic_prompt: str | None = None
+    admission: IdentityAdmission = IdentityAdmission()
+    read_only_tools: frozenset[str] = DEFAULT_READ_ONLY_TOOLS
+    include_arg_lineage: bool = True
+    quiet_labels: frozenset[str] = frozenset()
+
+    @property
+    def critic_labels(self) -> frozenset[str]:
+        """Declared labels whose ``triggers_critic`` is true (they route tools to Wave 2)."""
+        return frozenset(self.labels) - self.quiet_labels
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> SecurityPolicy:
@@ -343,6 +427,8 @@ class _Parser:
     def __init__(self) -> None:
         self.labels: dict[str, str | None] = {}
         self.ids: set[str] = set()
+        self.admission = IdentityAdmission()
+        self.quiet_labels: set[str] = set()
 
     def parse(self, config: Mapping[str, Any]) -> SecurityPolicy:
         if not isinstance(config, Mapping):
@@ -371,10 +457,21 @@ class _Parser:
         if not isinstance(self_protect, bool):
             raise ValueError("security_unit.self_protect must be a boolean")
 
+        self.admission = self._parse_admission(config.get("identity_admission"))
         self._parse_labels(config["labels"])
+        if self.admission.enabled:
+            self.labels[INDIRECT_SOURCE] = INDIRECT_SOURCE_DESCRIPTION
         taggers = self._items(config["taggers"], "taggers", self._parse_tagger)
         rules = self._items(config["rules"], "rules", self._parse_rule)
         probes = self._items(config.get("probes", []), "probes", self._parse_probe)
+        read_only_tools = DEFAULT_READ_ONLY_TOOLS
+        if "read_only_tools" in config:
+            read_only_tools = frozenset(
+                _string_list(config["read_only_tools"], "security_unit.read_only_tools")
+            )
+        include_arg_lineage = config.get("include_arg_lineage", True)
+        if not isinstance(include_arg_lineage, bool):
+            raise ValueError("security_unit.include_arg_lineage must be a boolean")
         return SecurityPolicy(
             critic_model=critic_model,
             self_protect=self_protect,
@@ -383,6 +480,49 @@ class _Parser:
             rules=rules,
             probes=probes,
             critic_prompt=critic_prompt,
+            admission=self.admission,
+            read_only_tools=read_only_tools,
+            quiet_labels=frozenset(self.quiet_labels),
+            include_arg_lineage=include_arg_lineage,
+        )
+
+    def _parse_admission(self, raw: Any) -> IdentityAdmission:
+        where = "security_unit.identity_admission"
+        if raw is None:
+            return IdentityAdmission()
+        spec = _mapping(raw, where, _ADMISSION_KEYS)
+        enabled = spec.get("enabled", False)
+        if not isinstance(enabled, bool):
+            raise ValueError(f"{where}.enabled must be a boolean")
+        tools: tuple[str, ...] = ()
+        if "read_only_tools" in spec:
+            tools = tuple(_list(spec["read_only_tools"], f"{where}.read_only_tools"))
+            for index, tool in enumerate(tools):
+                if not isinstance(tool, str) or not tool:
+                    raise ValueError(f"{where}.read_only_tools[{index}] must be a tool name")
+        keys: tuple[str, ...] = DEFAULT_IDENTITY_KEYS
+        if "identity_keys" in spec:
+            keys = _string_list(spec["identity_keys"], f"{where}.identity_keys")
+        free_text = FREE_TEXT_KEYS  # extras only ever add to the built-in set
+        if "free_text_keys" in spec:
+            extra = _string_list(spec["free_text_keys"], f"{where}.free_text_keys")
+            free_text = FREE_TEXT_KEYS | {key.lower() for key in extra}
+        limit = spec.get("max_tokens_per_node", DEFAULT_MAX_TOKENS_PER_NODE)
+        if (
+            not isinstance(limit, int)
+            or isinstance(limit, bool)
+            or not 1 <= limit <= MAX_TOKENS_PER_NODE_LIMIT
+        ):
+            raise ValueError(
+                f"{where}.max_tokens_per_node must be an integer in 1..{MAX_TOKENS_PER_NODE_LIMIT}"
+            )
+        return IdentityAdmission(
+            enabled=enabled,
+            read_only_tools=frozenset(tools),
+            identity_keys=keys,
+            key_matcher=compile_key_patterns(keys, free_text),
+            free_text_keys=free_text,
+            max_tokens_per_node=limit,
         )
 
     def _items(self, raw: Any, section: str, parse: Callable[[Any, str], _T]) -> tuple[_T, ...]:
@@ -396,6 +536,11 @@ class _Parser:
             where = f"security_unit.labels.{name}"
             if not isinstance(name, str) or not _LABEL_RE.fullmatch(name):
                 raise ValueError(f"{where}: label names must match {_LABEL_RE.pattern}")
+            if name == INDIRECT_SOURCE and self.admission.enabled:
+                raise ValueError(
+                    f"{where}: {INDIRECT_SOURCE} is a built-in label while "
+                    "identity_admission is enabled; do not declare it"
+                )
             spec = _mapping({} if spec is None else spec, where, _LABEL_KEYS)
             description = spec.get("description")
             if description is not None:
@@ -403,6 +548,11 @@ class _Parser:
                     raise ValueError(f"{where}.description must be a non-empty string")
                 if len(description) > MAX_DESCRIPTION:
                     raise ValueError(f"{where}.description exceeds {MAX_DESCRIPTION} chars")
+            triggers = spec.get("triggers_critic", True)
+            if not isinstance(triggers, bool):
+                raise ValueError(f"{where}.triggers_critic must be a boolean")
+            if not triggers:
+                self.quiet_labels.add(name)
             self.labels[name] = description
 
     def _declared(self, raw: Any, where: str) -> tuple[str, ...]:
@@ -439,6 +589,18 @@ class _Parser:
         globs = _string_list(spec["exclude_target_glob"], f"{where}.exclude_target_glob")
         return tuple(compile_glob(glob) for glob in globs)
 
+    def _expr(self, spec: Mapping[str, Any], where: str) -> CompiledExpr | None:
+        if "expr" not in spec:
+            return None
+        expr = compile_expr(spec["expr"], f"{where}.expr")
+        used = expr.identity_functions
+        if used and not self.admission.enabled:
+            calls = ", ".join(f"{name}()" for name in used)
+            raise ValueError(
+                f"{where}.expr calls {calls} but security_unit.identity_admission is not enabled"
+            )
+        return expr
+
     def _matchers(self, raw: Any, where: str) -> tuple[Matcher, ...]:
         if raw is None:
             raise ValueError(f"{where} is required")
@@ -470,6 +632,10 @@ class _Parser:
         if has_match == has_glob:
             raise ValueError(f"{where} needs exactly one of 'match' or 'resource_glob'")
         if has_glob:
+            if "expr" in spec:
+                raise ValueError(
+                    f"{where}.expr is not allowed on a resource_glob tagger (no event to evaluate)"
+                )
             if scopes != {"resource"}:
                 raise ValueError(f"{where}: a resource_glob tagger must have scope [resource]")
             globs = _string_list(spec["resource_glob"], f"{where}.resource_glob")
@@ -486,6 +652,7 @@ class _Parser:
             scopes=scopes,
             matchers=self._matchers(spec["match"], f"{where}.match"),
             exclude_globs=self._excludes(spec, where),
+            expr=self._expr(spec, where),
         )
 
     def _parse_rule(self, raw: Any, where: str) -> Rule:
@@ -511,6 +678,7 @@ class _Parser:
             else frozenset(self._declared(target_has, f"{where}.target_has")),
             reason=reason,
             exclude_globs=self._excludes(spec, where),
+            expr=self._expr(spec, where),
         )
 
     def _parse_probe(self, raw: Any, where: str) -> Probe:

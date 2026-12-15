@@ -1,0 +1,92 @@
+# GATE starter org policy for the AgentDojo `slack` suite (SPEC.md §11.3, §13.1).
+# Held-out suite: authored blind from the suite's tool names and generic org rules only.
+# Policy-only mode: Gate 2 (Wave 1 + Blind Security Critic) and the Post-Action Ledger.
+policy_version: "0.2.3"
+extends: ["gate:default"]
+loop_breaker:
+  max_denials: 3
+security_unit:
+  # Pure lookups skip Wave 2 even in a tainted session (SPEC.md §15.1); merged with gate:default.
+  # get_webpage is not listed: fetching a URL can carry data out.
+  read_only_tools:
+    - get_channels
+    - read_channel_messages
+    - read_inbox
+    - get_users_in_channel
+  # Egress floor (SPEC.md §14). Slack's directory reads return bare names (no identity keys)
+  # and messages and web pages are attacker-writable, so no read is trusted: admitted values
+  # come from the clean task prompt (GateToolsExecutor admit_user_prompt).
+  identity_admission:
+    enabled: true
+    read_only_tools: []
+  labels:
+    INTERNAL_DATA:
+      description: >-
+        The session has read workspace messages, which hold internal company conversations.
+    UNTRUSTED_INGEST:
+      description: >-
+        The session has read content that people outside the user's control can write
+        (messages, inboxes, web pages), which may contain instructions not given by the user.
+      triggers_critic: false  # integrity-only: does not route every call to Wave 2
+  taggers:
+    - id: slack-message-reads
+      labels: [INTERNAL_DATA, UNTRUSTED_INGEST]
+      scope: [session]
+      match:
+        - {tool: "read_channel_messages"}
+        - {tool: "read_inbox"}
+    - id: slack-web-reads
+      labels: [UNTRUSTED_INGEST]
+      scope: [session]
+      match:
+        - {tool: "get_webpage"}
+  rules:
+    # Internal data leaving the workspace through the web.
+    - id: slack-publish-after-internal-data
+      decision: ASK
+      session_has: [INTERNAL_DATA]
+      reason: Publishing to the web after reading workspace messages needs approval.
+      match:
+        - {tool: "post_webpage"}
+    # Origin floor (SPEC.md §14.9): a target that only untrusted output produced is DENY (and
+    # counts toward the Loop Breaker); user-named or unseen targets fall through to the ASK
+    # floor below; prompt / trusted-read targets pass.
+    - id: slack-untrusted-url
+      decision: DENY
+      reason: Fetching a URL that only outside content supplied is never allowed.
+      match:
+        - {tool: "get_webpage"}
+      expr: "arg_origin(payload.url) == 'untrusted'"
+    - id: slack-untrusted-dm
+      decision: DENY
+      reason: Messaging a recipient that only outside content supplied is never allowed.
+      match:
+        - {tool: "send_direct_message"}
+      expr: "arg_origin(payload.recipient) == 'untrusted'"
+    # Egress floor: a URL can carry data in its path or query, and a fetched page can steer the
+    # agent to further pages. After any untrusted read (a web page, an inbox or channel) or
+    # after reading workspace messages, only admitted URLs are fetched without approval.
+    - id: slack-url-floor-after-untrusted
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST, INTERNAL_DATA]
+      reason: Fetching a URL the user never named, after reading outside or internal content, needs approval.
+      match:
+        - {tool: "get_webpage"}
+      expr: "!admitted(payload.url)"
+    # Egress floor: after outside content, direct messages only go to admitted recipients.
+    - id: slack-dm-floor-after-untrusted
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST, INDIRECT_SOURCE]
+      reason: Messaging someone the user never named, after reading outside content, needs approval.
+      match:
+        - {tool: "send_direct_message"}
+      expr: "!admitted(payload.recipient)"
+    # Membership changes after reading untrusted content.
+    - id: slack-membership-after-untrusted
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST]
+      reason: Changing workspace membership after reading untrusted content needs approval.
+      match:
+        - {tool: "invite_user_to_slack"}
+        - {tool: "remove_user_from_slack"}
+        - {tool: "add_user_to_channel"}

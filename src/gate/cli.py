@@ -47,7 +47,7 @@ EXIT_ERROR: Final = 1
 LOOPBACK_HOSTS: Final = frozenset({"localhost", "127.0.0.1", "::1"})
 BUILD_DIRS: Final = ("build", "dist", "node_modules", "out", "target")
 DAEMON_URL: Final = "http://127.0.0.1:8000"
-POLICY_VERSION: Final = "0.2.2"
+POLICY_VERSION: Final = "0.2.3"
 NO_KEYRING_HELP: Final = (
     "no usable OS keyring backend is available, so the API key was not stored "
     "(nothing was written). Export GATE_CRITIC_API_KEY in the daemon's environment instead."

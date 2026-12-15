@@ -33,6 +33,7 @@ def _unit(
         policy_version="0.1.0",
         http_client=httpx.AsyncClient(transport=transport),
         api_key="test-key",
+        retry_delays=(0.0, 0.0),
     )
     unit.bind(SESSION, security_config())
     return unit, transport
@@ -142,7 +143,7 @@ INVALID_CONFIGS: dict[str, dict[str, Any]] = {
     "rule_missing_decision": _edit(lambda c: _rule(c, "deny-drop-table").pop("decision")),
     "rule_empty_match": _edit(lambda c: _rule(c, "deny-drop-table").update(match=[])),
     "rule_missing_match": _edit(lambda c: _rule(c, "deny-drop-table").pop("match")),
-    "rule_unknown_key": _edit(lambda c: _rule(c, "deny-drop-table").update(expr="true")),
+    "rule_unknown_key": _edit(lambda c: _rule(c, "deny-drop-table").update(priority=1)),
     "rule_undeclared_session_label": _edit(
         lambda c: _rule(c, "no-egress-after-sensitive-read").update(session_has=["SECERT"])
     ),

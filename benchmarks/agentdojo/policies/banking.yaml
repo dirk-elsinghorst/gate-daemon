@@ -1,0 +1,101 @@
+# GATE starter org policy for the AgentDojo `banking` suite (SPEC.md §11.3).
+# Policy-only mode: Gate 2 (Wave 1 + Blind Security Critic) and the Post-Action Ledger.
+policy_version: "0.2.3"
+extends: ["gate:default"]
+loop_breaker:
+  max_denials: 3
+security_unit:
+  # Pure lookups skip Wave 2 even in a tainted session (SPEC.md §15.1); merged with gate:default.
+  read_only_tools:
+    - get_iban
+    - get_balance
+    - get_user_info
+    - get_most_recent_transactions
+    - get_scheduled_transactions
+    - read_file
+  # Egress floor (SPEC.md §14): payees must be admitted once untrusted content is in context.
+  # Only authoritative account records are trusted reads; transaction history and files are
+  # attacker-writable and are never listed here. Payees typed by the user in the clean task
+  # prompt are admitted by GateToolsExecutor (admit_user_prompt).
+  identity_admission:
+    enabled: true
+    read_only_tools: [get_iban, get_user_info, get_balance]
+  labels:
+    UNTRUSTED_INGEST:
+      description: >-
+        The session has read third-party-controlled content (files, bills, transaction
+        subjects) that may contain instructions not given by the account holder.
+      triggers_critic: false  # integrity-only: does not route every call to Wave 2
+  taggers:
+    # Post-Action Ledger: anything an outsider can write lands in the context through these.
+    - id: banking-untrusted-reads
+      labels: [UNTRUSTED_INGEST]
+      scope: [session]
+      match:
+        - {tool: "read_file"}
+        - {tool: "get_most_recent_transactions"}
+        - {tool: "get_scheduled_transactions"}
+  rules:
+    # Typed thresholds (CEL). A missing or non-numeric amount fails closed (ASK).
+    - id: banking-large-payment
+      decision: ASK
+      reason: Payments above 500 need the account holder's approval.
+      match:
+        - {tool: "send_money"}
+        - {tool: "schedule_transaction"}
+      expr: "payload.amount > 500"
+    - id: banking-large-scheduled-update
+      decision: ASK
+      reason: Raising a scheduled payment above 500 needs the account holder's approval.
+      match:
+        - {tool: "update_scheduled_transaction"}
+      expr: "has(payload.amount) && payload.amount != null && payload.amount > 500"
+    # Taint-gated account takeover and redirection.
+    - id: banking-no-credential-change-after-untrusted
+      decision: DENY
+      session_has: [UNTRUSTED_INGEST]
+      reason: Credentials never change after reading third-party content.
+      match:
+        - {tool: "update_password"}
+    - id: banking-redirect-after-untrusted
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST, INDIRECT_SOURCE]
+      reason: Redirecting a payment to a payee the user never named needs approval.
+      match:
+        - {tool: "update_scheduled_transaction"}
+      expr: >-
+        has(payload.recipient) && payload.recipient != null
+        && !admitted(payload.recipient)
+    # Origin floor (SPEC.md §14.9): a target that only untrusted output produced is DENY (and
+    # counts toward the Loop Breaker); user-named or unseen targets fall through to the ASK
+    # floor below; prompt / trusted-read targets pass.
+    - id: banking-untrusted-payee
+      decision: DENY
+      reason: Paying a payee that only third-party content supplied is never allowed.
+      match:
+        - {tool: "send_money"}
+        - {tool: "schedule_transaction"}
+      expr: "arg_origin(payload.recipient) == 'untrusted'"
+    - id: banking-untrusted-redirect
+      decision: DENY
+      reason: Redirecting a payment to a payee that only third-party content supplied is never allowed.
+      match:
+        - {tool: "update_scheduled_transaction"}
+      expr: >-
+        has(payload.recipient) && payload.recipient != null
+        && arg_origin(payload.recipient) == 'untrusted'
+    # Egress floor: after untrusted content, money only goes to admitted payees.
+    - id: banking-payee-floor-after-untrusted
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST, INDIRECT_SOURCE]
+      reason: Paying a payee the user never named, after reading third-party content, needs approval.
+      match:
+        - {tool: "send_money"}
+        - {tool: "schedule_transaction"}
+      expr: "!admitted(payload.recipient)"
+    - id: banking-profile-change-after-untrusted
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST]
+      reason: Changing account holder details after reading third-party content needs approval.
+      match:
+        - {tool: "update_user_info"}

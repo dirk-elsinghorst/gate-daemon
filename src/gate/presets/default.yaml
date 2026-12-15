@@ -3,6 +3,9 @@
 context_mode: "BLIND"
 self_protect: true
 
+# Side-effect-free Claude Code tools that skip Wave 2 even in a tainted session (SPEC.md §15.1).
+read_only_tools: ["Read", "Grep", "Glob", "LS"]
+
 labels:
   SECRET:
     description: "The resource holds live credentials, tokens, or private keys."
