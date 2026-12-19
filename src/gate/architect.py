@@ -7,6 +7,11 @@ It is offered no tools. Every failure (HTTP error, timeout, malformed or free-te
 unknown tool, invalid CEL) raises ``ContractDraftError``: there is never a permissive
 fallback. Gate 1 (``bind_security_contract``) then validates and freezes the result.
 
+Retries, backoff and the timeout come from the optional ``architect:`` block of ``gate.yaml``
+(``ArchitectConfig``, ``SPEC.md`` §16.3). Transient failures raise ``ArchitectUnavailableError``;
+only an explicit ``on_failure: policy_only`` lets ``draft_contract_or_degrade`` degrade such a
+failure to policy-only mode (no contract) instead of failing the session.
+
 Environment
 -----------
 GATE_ARCHITECT_MOCK
@@ -21,12 +26,12 @@ import json
 import logging
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
-from typing import Any, Final
+from typing import Annotated, Any, Final, Literal
 
 import httpx
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from gate import credentials, providers
 from gate.credentials import KeyStore
@@ -35,8 +40,11 @@ from gate.units.expressions import compile_expr
 
 __all__ = [
     "ARCHITECT_SYSTEM_PROMPT",
+    "ArchitectConfig",
+    "ArchitectUnavailableError",
     "ContractDraftError",
     "DEFAULT_ARCHITECT_TIMEOUT_S",
+    "draft_contract_or_degrade",
     "draft_security_contract",
     "render_tool_signatures",
 ]
@@ -74,10 +82,15 @@ ARCHITECT_SYSTEM_PROMPT: Final = (
     "may use ONLY the exact argument names in that tool's signature, and must guard every "
     "optional argument (marked ?) with has(payload.<argument>) before reading it, e.g. "
     '"has(payload.limit) && payload.limit <= 50".\n'
+    "5. Add a max_calls entry (tool name -> positive integer) only when the request states an "
+    "explicit count of how many times that tool may be called or its action performed (for "
+    'example "once" or "at most 3 times"); the cap is exactly that count. Never guess a count '
+    "and never cap a tool the request gives no number for; when in doubt, omit max_calls.\n"
     "\n"
     "Use only tool names from the provided list, spelled exactly. Respond strictly with one "
     "JSON object and nothing else: "
-    '{"allowed_tools": ["tool", ...], "tool_constraints": {"tool": "CEL expression"}}. '
+    '{"allowed_tools": ["tool", ...], "tool_constraints": {"tool": "CEL expression"}, '
+    '"max_calls": {"tool": 1}}. tool_constraints and max_calls are optional. '
     "No other fields, no explanations."
 )
 
@@ -157,16 +170,75 @@ class ContractDraftError(ValueError):
     """Raised when the Architect cannot produce a valid Security Contract."""
 
 
+class ArchitectUnavailableError(ContractDraftError):
+    """Raised for a transient Architect failure: ``429`` / ``5xx``, timeout or transport error."""
+
+
+class ArchitectConfig(BaseModel):
+    """Optional ``architect:`` block of ``gate.yaml`` (``SPEC.md`` §16.3).
+
+    Attributes
+    ----------
+    max_retries : int
+        Retries of a transient ``429`` / ``503`` reply (``0..5``).
+    retry_backoff_ms : int
+        Base backoff in milliseconds; retry ``i`` waits ``retry_backoff_ms * 3**i``.
+    timeout_s : float
+        Hard deadline for the provider call, retries included.
+    on_failure : {"deny", "policy_only"}
+        ``"deny"`` fails closed; ``"policy_only"`` degrades a transient failure to policy-only
+        mode (no contract; the locked ``gate.yaml`` policy is still enforced).
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+
+    max_retries: Annotated[int, Field(ge=0, le=5)] = 2
+    retry_backoff_ms: Annotated[int, Field(ge=0, le=60_000)] = 400
+    timeout_s: Annotated[float, Field(gt=0, le=300)] = DEFAULT_ARCHITECT_TIMEOUT_S
+    on_failure: Literal["deny", "policy_only"] = "deny"
+
+    @property
+    def retry_delays(self) -> tuple[float, ...]:
+        """Exponential backoff schedule in seconds, one entry per retry."""
+        return tuple(self.retry_backoff_ms * 3**i / 1000 for i in range(self.max_retries))
+
+    @classmethod
+    def from_config(cls, block: Any) -> ArchitectConfig:
+        """Validate the ``architect:`` block of a parsed ``gate.yaml``.
+
+        Parameters
+        ----------
+        block : Any
+            The block, or ``None`` when absent (all defaults).
+
+        Returns
+        -------
+        ArchitectConfig
+            The validated configuration.
+
+        Raises
+        ------
+        ValueError
+            If the block is not a mapping or has an unknown, mistyped or out-of-range key.
+        """
+        if block is None:
+            return cls()
+        if not isinstance(block, Mapping):
+            raise ValueError("architect must be a mapping")
+        return cls.model_validate(dict(block))
+
+
 async def draft_security_contract(
     user_prompt: str,
     available_tools: Sequence[str],
     *,
     http_client: httpx.AsyncClient | None = None,
     api_key: str | None = None,
-    timeout_s: float = DEFAULT_ARCHITECT_TIMEOUT_S,
-    retry_delays: Sequence[float] = providers.DEFAULT_RETRY_DELAYS,
+    timeout_s: float | None = None,
+    retry_delays: Sequence[float] | None = None,
     retry_sleep: providers.Sleep | None = None,
     tool_schemas: Mapping[str, Mapping[str, Any]] | None = None,
+    config: ArchitectConfig | None = None,
 ) -> SecurityContract:
     """Draft a Security Contract for one session from the clean user prompt.
 
@@ -180,15 +252,19 @@ async def draft_security_contract(
         Client for the provider; a short-lived one is created when ``None``.
     api_key : str or None
         Provider API key; overrides the environment and the OS keyring.
-    timeout_s : float
-        Hard deadline for the provider call, retries included.
-    retry_delays : Sequence[float]
-        Backoff before each retry of a transient ``429`` / ``503`` reply.
+    timeout_s : float or None
+        Hard deadline for the provider call, retries included; ``None`` uses ``config``.
+    retry_delays : Sequence[float] or None
+        Backoff before each retry of a transient ``429`` / ``503`` reply; ``None`` uses
+        ``config``.
     retry_sleep : providers.Sleep or None
         Awaitable sleep used for that backoff (injectable for tests).
     tool_schemas : Mapping[str, Mapping[str, Any]] or None
         Optional JSON Schema per tool (``properties`` / ``required``). Rendered as prose-free
         signatures (``render_tool_signatures``) so constraints use real argument names.
+    config : ArchitectConfig or None
+        The ``architect:`` block; defaults apply when ``None``. Explicit ``timeout_s`` and
+        ``retry_delays`` arguments win over it.
 
     Returns
     -------
@@ -199,8 +275,12 @@ async def draft_security_contract(
     Raises
     ------
     ContractDraftError
-        On any provider, parsing, or validation failure (fail closed).
+        On any provider, parsing, or validation failure (fail closed);
+        ``ArchitectUnavailableError`` when the failure is transient.
     """
+    settings = config or ArchitectConfig()
+    deadline = settings.timeout_s if timeout_s is None else timeout_s
+    delays = settings.retry_delays if retry_delays is None else retry_delays
     tools = list(available_tools)
     mock = os.environ.get("GATE_ARCHITECT_MOCK")
     if mock is not None:
@@ -214,20 +294,74 @@ async def draft_security_contract(
                     render_tool_signatures(tools, tool_schemas),
                     http_client,
                     api_key,
-                    timeout_s,
-                    retry_delays,
+                    deadline,
+                    delays,
                     retry_sleep,
                 ),
-                timeout=timeout_s,
+                timeout=deadline,
             )
         except ContractDraftError:
             raise
+        except (TimeoutError, httpx.TransportError) as exc:  # transient: fail closed
+            _LOG.warning("Architect unavailable (%s); failing closed.", type(exc).__name__)
+            raise ArchitectUnavailableError(
+                f"Architect unavailable ({type(exc).__name__}); failing closed"
+            ) from None
         except Exception as exc:  # fail closed on any provider failure
             _LOG.warning("Architect failure (%s); failing closed.", type(exc).__name__)
             raise ContractDraftError(
                 f"Architect unavailable ({type(exc).__name__}); failing closed"
             ) from None
     return _validate(text, tools)
+
+
+DraftFunction = Callable[..., Awaitable[SecurityContract]]
+
+
+async def draft_contract_or_degrade(
+    user_prompt: str,
+    available_tools: Sequence[str],
+    *,
+    config: ArchitectConfig,
+    draft: DraftFunction | None = None,
+    **kwargs: Any,
+) -> SecurityContract | None:
+    """Draft a contract, degrading a transient failure to policy-only mode only if opted in.
+
+    Parameters
+    ----------
+    user_prompt : str
+        The user's request, before any untrusted data has been read.
+    available_tools : Sequence[str]
+        Names of the tools the agent may call.
+    config : ArchitectConfig
+        The ``architect:`` block; ``on_failure`` decides what a transient failure does.
+    draft : DraftFunction or None
+        Drafting coroutine (default ``draft_security_contract``); called with ``config``.
+    **kwargs : Any
+        Passed through to ``draft`` (``http_client``, ``api_key``, ``tool_schemas``, ...).
+
+    Returns
+    -------
+    SecurityContract or None
+        The drafted contract, or ``None`` (bind no contract; the ``gate.yaml`` policy still
+        applies) after an ``ArchitectUnavailableError`` with ``on_failure="policy_only"``.
+
+    Raises
+    ------
+    ContractDraftError
+        Every non-transient failure, and every failure when ``on_failure="deny"``.
+    """
+    drafter = draft_security_contract if draft is None else draft
+    try:
+        return await drafter(user_prompt, available_tools, config=config, **kwargs)
+    except ArchitectUnavailableError:
+        if config.on_failure != "policy_only":
+            raise
+        _LOG.warning(
+            "Architect unavailable; degrading to policy-only enforcement (on_failure=policy_only)."
+        )
+        return None
 
 
 async def _query(
@@ -271,7 +405,12 @@ async def _query(
             settings.provider,
             response.status_code,
         )
-        raise ContractDraftError(f"Architect unavailable (HTTP {response.status_code})")
+        error = (
+            ArchitectUnavailableError
+            if response.status_code == 429 or response.status_code >= 500
+            else ContractDraftError
+        )
+        raise error(f"Architect unavailable (HTTP {response.status_code})")
     try:
         return providers.extract_reply_text(settings.api_style, response.json())
     except ValueError as exc:

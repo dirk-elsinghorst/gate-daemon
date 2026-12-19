@@ -1,6 +1,6 @@
 # gate-daemon
 
-Runtime governance and adversarial verification for autonomous AI agents (**GATE v2.0**) · `v0.2.3` · Apache-2.0
+Runtime governance and adversarial verification for autonomous AI agents (**GATE v2.0**) · `v0.3.0` · Apache-2.0
 
 `gate-daemon` is a lightweight, transport-agnostic Policy Decision Point (PDP). It sits beside an existing agent harness and vetoes risky tool calls *before* they run, without replacing the agent loop. Every decision runs deterministic policy first (Wave 1) and calls the LLM Blind Security Critic (Wave 2) only when that policy can't decide.
 
@@ -86,17 +86,18 @@ Execution Agent ─► tool call / final reply ─► Gate 2 (Wave 1 ─► Wave
 
 **Shipped today vs. upcoming**
 
-- **Shipped (`v0.2.2` + `v0.2.3`):**
+- **Shipped (`v0.2.2` – `v0.3.0`):**
   - the Gate 2 Security Unit: Wave 1 policy, taint, probes, CEL `expr` rules, the egress floor and
     Session Provenance DAG, the Wave 2 Blind Security Critic and the Loop Breaker;
   - the Security Architect and Gate 1 (full contract mode for the Security slice);
   - the Post-Action Ledger;
-  - the `in-toto`-shaped `audit.jsonl`.
+  - the `in-toto` `audit.jsonl` (keyed digests, hash chain, optional DSSE signatures, `v0.3.0`);
+  - gateway and agent transports: AuthZEN Obligations, `ext-authz`, Gemini CLI hooks (`v0.3.0`).
 - **Upcoming (`v0.4.0`):** the Alignment Unit (`SCOPED` Alignment Critic, Gate 1 Alignment slice,
   checkpoint convergence checks), configurable effect tiers (`read` / `local_reversible` /
   `commit`), and Gate 3.
 
-## What ships today (`v0.2.3`)
+## What ships today (`v0.3.0`)
 
 | Area | What you get |
 |---|---|
@@ -107,6 +108,10 @@ Execution Agent ─► tool call / final reply ─► Gate 2 (Wave 1 ─► Wave
 | **Security Architect + Gate 1 contracts** *(v0.2.3)* | Optional full contract mode: from the clean prompt alone, the Architect drafts a typed `SecurityContract` (allowed tools plus per-tool CEL constraints). It is offered no tools itself. Gate 1 validates the contract, can only narrow the policy, and freezes it before the first tool call. Optional `tool_schemas` reach the Architect as description-stripped signatures (`send(to: string, cc?: array)`), so tool definitions cannot prompt-inject it. Any drafting error fails closed. |
 | **Egress floor `admitted()`** *(v0.2.3)* | `identity_admission` admits a recipient, payee or URL only if the user typed it in the clean prompt or an authoritative read-only lookup returned it. A rule such as `!admitted(payload.recipient)` keeps injected addresses out. Values are held only as keyed HMAC-SHA256 digests. |
 | **Session Provenance DAG** *(v0.2.3)* | Every value is traced to the node that produced it. `arg_origin()` returns `prompt` / `trusted_read` / `user_named_source` / `untrusted` / `unseen`, so policies can `DENY` untrusted-origin targets and `ASK` on the rest. Multi-hop taint marks poisoned lookups `INDIRECT_SOURCE`. Wave 2 receives a metadata-only `arg_lineage`, with no values. Wave 1 stays far under 1 ms, however much the session has read. |
+| **Contract caps & redaction** *(v0.3.0)* | Per-tool `max_calls` in a `SecurityContract` stops duplicate and split-call loops. Nested `url` / `uri` fields are reduced to `scheme://host` before Wave 2, closing query-string injection. The Architect's retries, backoff, timeout and `on_failure` (`deny` or `policy_only`) are configurable in an `architect:` block. |
+| **Multi-transport PIP probes** *(v0.3.0)* | One cached, timeout-bounded, fail-closed probe interface: `subprocess` (`shell=False`, stdin only), in-process `plugin` entry points (`gate.probes`), and read-only `http` endpoints (OPA, Cedar, internal risk APIs) behind an SSRF guard. An `expr` gate runs a probe only when needed, e.g. `!admitted(payload.recipient)`. |
+| **Gateway & agent interop** *(v0.3.0)* | AuthZEN 1.0 Obligations for `ASK` / `ESCALATE` and COAZ-MCP request shapes on `/access/v1/evaluation`; `POST /ext-authz` for HTTP external-authorization gateways, with a turnkey [`recipes/agentgateway/`](recipes/agentgateway/) recipe; `gate init --managed` for Claude Code Managed Settings; Gemini CLI `BeforeTool` / `AfterTool` hooks that fail closed when the daemon is down. |
+| **Tamper-evident audit & tracing** *(v0.3.0)* | Audit digests are keyed HMAC-SHA256 and every line is hash-chained (`seq`, `prev_digest`). With `audit.sign: true`, each line is an Ed25519-signed DSSE envelope around an `in-toto` Statement; `gate verify-audit` reports any tampered, deleted, reordered or spliced line (tail truncation needs an external checkpoint). Opt-in OpenTelemetry emits one metadata-only `gate.decision` span per decision, nested under an upstream W3C `traceparent`. |
 | **`gate:strict` preset** *(v0.2.2)* | Extends `gate:default`. Once the session has touched secrets, every `Bash` command asks for approval, except plain `pytest`, `ruff`, `mypy`, `git status`, `git diff` with no `;`, `&`, `\|`, backticks, `$(`, `<(`, `>(` or newlines. |
 | **Content probes** | Deterministic subprocess checks (e.g. a secret scanner) with `shell=False`, mandatory `timeout_ms`, and untrusted data passed **only via stdin**. Probes fail closed. |
 | **Taint tracking** | Session-scoped labels (`session_has`, e.g. "no egress after reading a secret") and resource-scoped labels (`target_has`, e.g. "no `tar`/`mv` of a labeled file"). Directories and shell globs inherit the dynamic labels of the files they cover *(v0.2.2)*, so `tar notes/`, `tar .` and `tar notes/*` all count as archiving the labeled file (`src/*` does not). `result` probes can scan any tool's output, so an unknown source (a SQLite query, a custom CLI) taints the session too. |
@@ -115,9 +120,9 @@ Execution Agent ─► tool call / final reply ─► Gate 2 (Wave 1 ─► Wave
 | **Opaque denials** *(v0.2.2)* | The agent sees only `Action blocked by GATE security policy.` on every `DENY`, so it cannot probe which file, label, probe, or rule fired. `ASK` keeps its full reason for the human. The full `reason` and `rule_id` go to `audit.jsonl` and the daemon log. |
 | **Hardening** | Built-in self-protection of `.claude/`, `gate.yaml`, `.gate.lock` and `src/gate/`. SHA-256 **Policy Lock** (`.gate.lock` or `GATE_POLICY_SHA256`): a tampered policy starts the daemon in lockdown, denying everything. |
 | **Wave 2: Blind Security Critic** | Cross-vendor LLM critic ("Blind Critic" for short) with 6 provider presets: `claude`, `openai`, `gemini`, `grok`, `ollama`, `custom`. Keys live in the OS keyring or `GATE_CRITIC_API_KEY`, never in plaintext on disk. Any critic error, timeout, or malformed reply → `DENY`. HTTP errors are logged with the numeric status (`401`/`402`/`429`/…), the provider, and a sanitized error summary, never the key *(v0.2.2)*. An optional `security_unit.critic_prompt` in `gate.yaml` (covered by the Policy Lock) replaces the built-in prompt *(v0.2.2)*. |
-| **Loop Breaker & audit** | Repeated denials freeze the session (`ESCALATE`). Every decision is appended to `audit.jsonl` as a metadata-only, `in-toto`-shaped receipt (no raw contents or secrets). |
-| **CLI** | `gate init` · `gate config set\|show` · `gate lock` · `gate check` |
-| **Adapters** | Claude Code lifecycle hooks (`PreToolUse`, `PostToolUse`) and OpenID AuthZEN 1.0 (`POST /access/v1/evaluation`). |
+| **Loop Breaker & audit** | Repeated denials freeze the session (`ESCALATE`). Every decision is appended to `audit.jsonl` as a metadata-only `in-toto` receipt (no raw contents or secrets). |
+| **CLI** | `gate init [--managed]` · `gate config set\|show` · `gate lock` · `gate check` · `gate audit-keygen` · `gate verify-audit` |
+| **Adapters** | Claude Code lifecycle hooks (`PreToolUse`, `PostToolUse`), OpenID AuthZEN 1.0 (`POST /access/v1/evaluation`), gateway external authorization (`POST /ext-authz`) *(v0.3.0)* and Gemini CLI hooks (`/hook/gemini/before-tool`, `/hook/gemini/after-tool`) *(v0.3.0)*. |
 | **AgentDojo benchmark harness** *(v0.2.3)* | `benchmarks/agentdojo/`: a drop-in `GateToolsExecutor` and four blind starter policies. A 25% Dev / 75% Held-Out task split runs through `calibrate` → `freeze` → `final`: `freeze.json` pins the commit, file hashes and split, and `final` refuses if anything changed. Results come out as a self-contained `report.html` and `summary.md`. |
 
 ### What the Blind Security Critic is, and what it isn't
@@ -175,9 +180,13 @@ The demo's [README](demos/coding-agent/README.md) has the full walkthrough, incl
 | **VS Code / JetBrains extension** | ✅ Supported | Reads the same `.claude/settings.json` hooks; open `demos/coding-agent/` as the workspace for the demo |
 | **Claude Desktop (Code tab, local)** | ✅ Supported | Local sessions read the same hooks |
 | **Claude Desktop (Chat) / Claude.ai web** | ❌ Not yet | No lifecycle hooks; requires a future MCP reverse proxy |
+| **Gemini CLI** | ✅ Supported *(v0.3.0)* | `BeforeTool` / `AfterTool` command hooks (`SPEC.md` §18.4) |
+| **MCP gateways (e.g. `agentgateway`)** | ✅ Supported *(v0.3.0)* | `POST /ext-authz`; see [`recipes/agentgateway/`](recipes/agentgateway/) |
 | **Other agents / gateways** | ✅ Supported | Via OpenID AuthZEN 1.0 (`POST /access/v1/evaluation`) |
 
-A project-level `.claude/settings.json` is ideal for local development and demos. Enterprise deployments should enforce the hooks through Claude Code Managed Settings (`allowManagedHooksOnly`, `allowedHttpHookUrls`) so they can't be removed per project.
+A project-level `.claude/settings.json` is ideal for local development and demos. Enterprise deployments should enforce the hooks through Claude Code Managed Settings (`allowManagedHooksOnly`, `allowedHttpHookUrls`) so they can't be removed per project; `gate init --managed` writes a starting `managed-settings.json`.
+
+Optional extras: `pip install "gate-daemon[audit-sign]"` for signed audit logs and `pip install "gate-daemon[otel]"` for OpenTelemetry spans.
 
 ## Development
 

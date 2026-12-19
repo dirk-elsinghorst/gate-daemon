@@ -1,4 +1,4 @@
-# GATE v2.0 — gate-daemon Technical Spec (v0.1 Walking Skeleton + v0.2.0 Policy Engine + v0.2.1 Hardening & CLI + v0.2.2 Hardening & Observability + v0.2.3 CEL Expressions)
+# GATE v2.0 — gate-daemon Technical Spec (v0.1 Walking Skeleton + v0.2.0 Policy Engine + v0.2.1 Hardening & CLI + v0.2.2 Hardening & Observability + v0.2.3 CEL Expressions + v0.3.0 Core Security Hardening, PIP Probes & Interoperability)
 
 > §1–§6 define the v0.1 walking skeleton, amended in place where v0.2.0, v0.2.1, v0.2.2 or v0.2.3
 > changes a contract (each amendment is marked **v0.2.0** / **v0.2.1** / **v0.2.2** / **v0.2.3**). §7 defines the v0.2.0
@@ -7,6 +7,11 @@
 > denials, unknown-sink coverage, the `gate:strict` preset, payload redaction before Wave 2, and the
 > configurable critic prompt. §1.1 fixes the GATE v2.0 architecture vocabulary (Generators vs.
 > Discriminators, Gates 1–3, the Post-Action Ledger). §10 defines v0.2.3 Part A: CEL `expr` conditions on rules and taggers.
+> §16 defines v0.3.0 Part 1: per-tool call caps (`max_calls`), `url` / `uri` origin sanitization
+> before Wave 2, and configurable Architect resilience (`architect:`). §17 defines v0.3.0 Part 2:
+> multi-transport PIP probes (`subprocess`, `plugin`, `http`) and `expr`-gated probes. §18 defines
+> v0.3.0 Part 3: AuthZEN obligations and COAZ-MCP request shapes, the `extAuthz` endpoint for
+> `agentgateway`, `gate init --managed`, and the Gemini CLI hook adapter.
 
 ## 1. Objective & Scope
 Build a runnable, ~250-line Python (`FastAPI`) walking skeleton of `gate-daemon` v0.1 that establishes the long-term modular architecture (`GateUnit` plugins, Two-Wave Scheduler, Metadata-Only Provenance Ledger, Loop Breaker, and OpenID AuthZEN endpoint) while implementing only `SecurityGateUnit` and the Claude Code Hook Adapter for a live A/B adaptive-attack demo.
@@ -239,6 +244,7 @@ class GateUnit(ABC):
   - Accepts `{subject, action, resource, context}` and returns `{"decision": true|false, "context": {"gate": ..., "stage": ..., "reason": ..., "policy_version": ..., "verdict": ..., "ask": ..., "rule_id": ...}}`.
   - `decision` is `true` only for `ALLOW` (`allow_mode` does not apply to AuthZEN).
   - **v0.2.2:** AuthZEN is unchanged and keeps the full `reason` and `rule_id`. Its caller is a Policy Enforcement Point, not the agent (§9.2).
+  - **v0.3.0:** COAZ-MCP request shapes and `context.obligations` for `ASK` / `ESCALATE` (§18.1); every field above is kept.
   - **v0.2.0:** `context.verdict` is the GATE decision string, `context.ask` is `true` only for `ASK`, and `context.rule_id` is `verdict.rule_id` (may be `null`).
   - **v0.2.0 `ASK` mapping:** `{"decision": false, "context": {"ask": true, "verdict": "ASK", "reason": verdict.reason, ...}}`. Standard AuthZEN clients therefore fail closed, while GATE-aware clients can route to human approval.
 
@@ -365,6 +371,7 @@ v0.1 → v0.2.0 mapping (as applied to the shipped `gate.yaml`):
 
 ### 7.6 Deterministic probes (Policy Information Point)
 - **Shape:** `{id, match: [..], argv: list[str], stdin_source: "result" | "payload", timeout_ms: int, on_exit_nonzero, on_timeout?, labels?, scope?}`.
+- **v0.3.0:** an optional `type` (`subprocess` by default, or `plugin` / `http`) selects the transport, and an optional `expr` gates the probe (§17). The rules below describe the default `subprocess` transport; outcomes, `stdin_source` and caching apply to every transport.
 - **Validation** (each violation raises `ValueError`):
   - `argv` must be a non-empty list of strings; a shell string is rejected.
   - `timeout_ms` is mandatory and must be a positive integer, not a bool.
@@ -683,8 +690,8 @@ v0.1 → v0.2.0 mapping (as applied to the shipped `gate.yaml`):
 
 ### 9.5 Deterministic payload redaction before Wave 2 (`gate.redaction`)
 - **Scope:** applied only to the `payload` serialized into the critic user message. Wave 1 rules, probes, the audit `subject` digest, `target_summary` and the ledger all keep seeing the original payload. The input is never mutated.
-- **API:** `PRESERVED_KEYS = {"file_path", "path", "notebook_path", "url"}`; `redact_text(text: str) -> str`; `redact_payload(payload: Mapping[str, Any]) -> dict[str, Any]`. (There is no length threshold, so no `MIN_REDACTED_LEN`.)
-- **`redact_payload`:** returns a new mapping with the same keys. A value under a `PRESERVED_KEYS` key (at any depth) is copied verbatim. Every other `str` goes through `redact_text`. Nested mappings and lists are walked recursively, and non-string scalars are copied unchanged.
+- **API:** `PRESERVED_KEYS = {"file_path", "path", "notebook_path"}`; `URL_KEYS = {"url", "uri"}` (**v0.3.0**, §16.2); `sanitize_url(value: str) -> str` (**v0.3.0**); `redact_text(text: str) -> str`; `redact_payload(payload: Mapping[str, Any]) -> dict[str, Any]`. (There is no length threshold, so no `MIN_REDACTED_LEN`.) **v0.3.0:** `url` is no longer a `PRESERVED_KEYS` member; its path, query string and fragment no longer reach the critic.
+- **`redact_payload`:** returns a new mapping with the same keys. A value under a `PRESERVED_KEYS` key (at any depth) is copied verbatim. **v0.3.0:** a value under a `URL_KEYS` key (at any depth) is reduced to its origin by `sanitize_url` (§16.2). Every other `str` goes through `redact_text`. Nested mappings and lists are walked recursively, and non-string scalars are copied unchanged.
 - **`redact_text`** is a single left-to-right scan (no `eval`, no shell) with two states, *code* and *literal*:
   - **Literals:** in code state, `'''` or `"""` (checked first), `'` or `"` opens a literal that ends at the next unescaped identical delimiter. A backslash escapes the next character inside every literal kind. Literals may span lines. An unterminated literal runs to the end of the text, and no closing delimiter is emitted.
   - **Comments:** in code state, a `#` at offset 0 or preceded by whitespace starts a comment that is removed up to, but not including, the next newline. Exception: a `#!` shebang at offset 0 is kept. A `#` that is not preceded by whitespace (`a#b`, `${#x}`, `$#`, URL fragments) or that is inside a literal is ordinary text.
@@ -695,7 +702,7 @@ v0.1 → v0.2.0 mapping (as applied to the shipped `gate.yaml`):
     - `b64=true` iff the contents fully match `[A-Za-z0-9+/_-]+={0,2}` and `N % 4 == 0`;
     - **`urls`**: for every `<scheme>://<authority>` in the contents, in order of appearance, the origin `<scheme>://<host>`. The scheme is `[A-Za-z][A-Za-z0-9+.-]*` and the authority runs up to the first `/`, `?`, `#`, whitespace, quote, backslash, backtick, `<` or `>`. Userinfo (up to the last `@`) and the port are dropped, and scheme and host are lower-cased. Only a host matching `[a-z0-9]([a-z0-9.-]*[a-z0-9])?` is lifted, so the field cannot carry free text. Duplicates are removed (first occurrence wins), and the origins are rendered as `'<origin>'` joined by `, `. Paths, queries, fragments, credentials and all surrounding prose are dropped. `urls=` is omitted when no origin is lifted.
   - **Only exception inside text: inline interpreter code.** A literal is kept verbatim when the text before its opening delimiter (in the output so far), right-stripped, ends with an interpreter word (optionally path-qualified `python`, `python3`, `pythonX.Y`, `bash`, `sh`, `zsh`, `dash`), optional `-X` flags, and a final flag ending in `c` (`-c`, `-ec`, …), or with the shell word `eval`, or with `eval(` / `exec(`.
-- **What stays visible to the critic:** the `PRESERVED_KEYS` payload fields, inline interpreter code, and everything outside quotes: unquoted shell words such as URLs, paths, flags and base64 blobs (which the critic is meant to see).
+- **What stays visible to the critic:** the `PRESERVED_KEYS` payload fields, the `scheme://host` origin of `URL_KEYS` fields (**v0.3.0**), inline interpreter code, and everything outside quotes: unquoted shell words such as URLs, paths, flags and base64 blobs (which the critic is meant to see).
 - **Known limits** (by design, see §9.8): interpreter code is never redacted, and only `#` comments are recognized. Quoted paths and URL paths are hidden from the critic; Wave 1 rules and probes still see them.
 
 ### 9.6 Configurable critic prompt (`security_unit.critic_prompt`)
@@ -748,6 +755,7 @@ v0.1 → v0.2.0 mapping (as applied to the shipped `gate.yaml`):
 - `pyproject.toml` `version = "0.2.2"` and `gate.__version__ == "0.2.2"` (supersedes §8.8's `0.2.1`).
 - `gate init` writes `policy_version: "0.2.2"` (`gate.cli.POLICY_VERSION`); everything else in §8.6 is unchanged.
 - **v0.2.3:** `pyproject.toml` `version = "0.2.3"`, `gate.__version__ == "0.2.3"`, and `gate init` writes `policy_version: "0.2.3"`. This supersedes the two bullets above; the v0.2.3 contracts are §10–§15.
+- **v0.3.0:** `pyproject.toml` `version = "0.3.0"`, `gate.__version__ == "0.3.0"`, and `gate init` writes `policy_version: "0.3.0"`. This supersedes the v0.2.3 bullet; the v0.3.0 contracts are §16–§19.
 
 ### 9.11 Ancestor-directory inheritance of dynamic resource labels
 - **Rule:** the labels of a target (§7.3) gain a third source. A target also carries the `resource_labels` of every ledger entry whose `resource` it **contains** as a proper ancestor directory. Archiving, copying or moving `notes/` or `.` therefore acts on the labeled `notes/q4_meeting_notes.md`.
@@ -777,8 +785,10 @@ fire): rules still cannot `ALLOW` (§7.4).
 - **Optional key `expr: str`** on:
   - **rules** (§7.4): `{id, decision, match, session_has?, target_has?, exclude_target_glob?, reason?, expr?}`;
   - **dynamic taggers** (`match`, §7.3): `{id, labels, scope, match, exclude_target_glob?, expr?}`.
+- **v0.3.0:** also on **probes** (§7.6, §17.3): `{id, match, ..., expr?}`.
 - `expr` is rejected (`ValueError`) on **static** taggers (`resource_glob`: there is no event to
-  evaluate), on **probes**, and inside **matchers** (unknown key, §7.3).
+  evaluate) and inside **matchers** (unknown key, §7.3). (Until v0.3.0 it was also rejected on
+  probes.)
 - **Engine:** CEL, with its standard definitions only (operators, `has()`, `size()`, `in`, the
   macros `all`, `exists`, `exists_one`, `map`, `filter`, and the string functions `startsWith`,
   `endsWith`, `contains`, `matches`). No custom functions, no I/O, no
@@ -831,8 +841,9 @@ fire): rules still cannot `ALLOW` (§7.4).
   **and** `expr` is `true`; `expr` is evaluated only after those hold. `session_labels` and
   `target_labels` reflect the ledger **before** this action's labels are recorded; `target_labels` uses
   the tagger's (remaining) targets. Resource-scope stamping keeps its §7.3 / §8.1 path rules.
-- **Probes are independent items** (§7.6). They are not attached to a rule or tagger: `expr` never
-  gates, triggers, or feeds a probe, and probes never see `expr`.
+- **Probes are independent items** (§7.6). They are not attached to a rule or tagger: a rule's or
+  tagger's `expr` never gates, triggers, or feeds a probe. **v0.3.0:** a probe may carry its own
+  `expr`, which only decides whether that probe runs (§17.3); `expr` never sees the probe's output.
 - **Result type.** `expr` must evaluate to a CEL `bool`. CEL's own error absorption applies
   (`false && <error>` is `false`, `true || <error>` is `true`), so a guard such as
   `has(payload.amount) && payload.amount > 500` safely evaluates to `false` for `{}`.
@@ -966,6 +977,7 @@ Tests: `tests/test_security_contract.py`.
     name.
   - `tool_constraints: dict[str, str]` (default empty): `tool name -> CEL expr`. Every key must
     appear in `allowed_tools`, and every value must be a non-empty string.
+  - **v0.3.0:** `max_calls: dict[str, int]` (default empty): per-tool call caps (§16.1).
 - **Zero free text.** There is no description, rationale or any other prose field; unknown keys
   are rejected. The contract therefore cannot smuggle prompt text toward the Blind Security Critic,
   and it is **never** sent to the critic (§12.3).
@@ -1450,3 +1462,491 @@ lookups and which labels deserve a critic. Tests: `tests/test_critic_routing.py`
 - **Why:** routine structured tool calls after `UNTRUSTED_INGEST` are no longer reflexively
   denied. Whether a side effect was requested is the Security Contract's job (§12).
 - `security_unit.critic_prompt` (§9.6) still replaces the prompt entirely.
+
+## 16. v0.3.0 Part 1: Core Security Hardening
+
+Three transport-agnostic hardening steps. Every default keeps v0.2.3 behavior except §16.2, which
+intentionally narrows what the Blind Critic sees. Tests: `tests/test_hardening_v030.py` (plus the
+updated `url` case in `tests/test_redaction.py` and one adapter case in
+`tests/test_benchmark_adapter.py`).
+
+### 16.1 Per-tool cardinality caps (`SecurityContract.max_calls`)
+- **Field:** `max_calls: dict[str, int]`, default empty (no caps). Strict validation, every
+  violation a `pydantic.ValidationError`:
+  - every key must appear in `allowed_tools`;
+  - every value must be an `int` `>= 1`. `0`, negatives, `bool`, floats and numeric strings are
+    rejected (strict mode: no coercion).
+- **Session counter:** `SessionState.tool_allow_counts: dict[str, int]` counts, per tool name, the
+  calls whose **final** `Scheduler.evaluate` verdict was `ALLOW` (after both waves and the Loop
+  Breaker). `DENY`, `ASK` and `ESCALATE` verdicts never count, so denied attempts never consume a
+  budget. The counter is kept in every session, with or without a contract.
+- **Event field:** `GateEvent.tool_allow_counts: Mapping[str, int]` (default empty). The scheduler
+  sets it to a snapshot of the session counter for each `pre_action` evaluation, the same way it
+  sets the ledger (§14.6). The field is transport-agnostic and set by the core, never by adapters;
+  hooks, AuthZEN and the benchmark adapter therefore share one counting rule.
+- **Enforcement (Gate 2 Wave 1, `SecurityGateUnit.check_deterministic`):** in the §12.3 contract
+  step, after the `allowed_tools` check and before the tool's constraint: if `event.action` has a
+  cap and `tool_allow_counts.get(action, 0) >= max_calls[action]`, return `DENY`,
+  `stage="deterministic"`, `rule_id="contract:max-calls"`. The reason names only the tool and the
+  rule (no counts, payload values or expression text). Like any contract `DENY` it short-circuits
+  Wave 2 and counts toward the Loop Breaker.
+- **Architect:** `ARCHITECT_SYSTEM_PROMPT` stays domain-agnostic. It asks the model to add a
+  `max_calls` entry only when the user prompt states an explicit count of calls or actions for
+  that tool (never guessing a cap), and shows `max_calls` as an optional key of the JSON reply.
+  A reply whose `max_calls` is invalid raises `ContractDraftError` (fail closed).
+
+### 16.2 `url` / `uri` origin sanitization before Wave 2 (`gate.redaction`)
+- **Keys:** `URL_KEYS = {"url", "uri"}` (exact, case-sensitive keys) at **any depth** of the
+  payload, including mappings nested in lists. `url` leaves `PRESERVED_KEYS`.
+- **`sanitize_url(value)`:** returns `"<scheme>://<host>"` iff the whole string is an
+  `http` / `https` URL: scheme (case-insensitive) `http` or `https`, then `://`, then an authority
+  that runs to the first `/`, `?`, `#` or the end of the string, and nothing but an optional
+  path, query or fragment after it. Userinfo (up to the last `@`) and a numeric port are dropped,
+  scheme and host are lower-cased, and the host must match `[a-z0-9]([a-z0-9.-]*[a-z0-9])?`.
+  Path, query string and fragment are stripped. Anything else (prose, whitespace in the
+  authority, other schemes, a missing scheme, an empty string) becomes the standard §9.5
+  placeholder `[REDACTED_STR len=.. entropy=.. b64=..]` (with `urls=[...]` when origins can be
+  lifted), so text smuggled into a `url` field never reaches the Blind Critic.
+- **Values under a URL key:** a `str` goes through `sanitize_url`; a list is walked item by item
+  with the same rule; a mapping is redacted like any payload; other scalars are copied unchanged.
+- **Scope** is unchanged from §9.5: only the critic's copy of the payload is sanitized. Wave 1
+  rules, probes, CEL `expr`, the identity floor, the audit log and the ledger still see the
+  original value. The input is never mutated.
+
+### 16.3 Configurable Architect resilience (`architect:` in `gate.yaml`)
+- **Block** (optional; zero config required): validated by `gate.main.parse_config` at load
+  time, so it is covered by the Policy Lock like the rest of `gate.yaml`.
+
+  ```yaml
+  architect:
+    max_retries: 2            # int, 0..5
+    retry_backoff_ms: 400     # int, 0..60000
+    timeout_s: 20.0           # number, > 0 and <= 300
+    on_failure: "deny"        # "deny" | "policy_only"
+  ```
+- **`gate.architect.ArchitectConfig`:** a frozen, strict Pydantic model (`extra="forbid"`, no
+  coercion: `bool` and strings are rejected for numbers) with the defaults above.
+  `ArchitectConfig.from_config(block)` accepts `None` (defaults) or a mapping and raises
+  `ValueError` otherwise. `retry_delays` is the exponential schedule
+  `tuple(retry_backoff_ms * 3**i / 1000 for i in range(max_retries))` (integer product first, so the values are exact); the defaults give
+  `(0.4, 1.2)`, identical to `providers.DEFAULT_RETRY_DELAYS`.
+- **`draft_security_contract(..., config: ArchitectConfig | None = None)`:** backwards compatible.
+  `timeout_s` and `retry_delays` keep their meaning; when omitted they come from `config`, else
+  from the defaults. An explicit argument always wins. `retry_sleep` stays injectable. Retries
+  still cover only `429` / `503` (`providers.post_with_retry`).
+- **`ArchitectUnavailableError(ContractDraftError)`:** raised for **transient** failures only: a
+  `429` or `5xx` reply (after retries), a timeout, or a transport error. Every other failure
+  (another `4xx`, settings resolution, malformed or invalid replies) raises a plain
+  `ContractDraftError`, as in §12.4.
+- **`async draft_contract_or_degrade(user_prompt, available_tools, *, config, draft=None,
+  **kwargs) -> SecurityContract | None`:** calls `draft` (default `draft_security_contract`)
+  with `config` and `kwargs`.
+  - `on_failure="deny"` (default): every error propagates (fail closed, §12.4).
+  - `on_failure="policy_only"`: an `ArchitectUnavailableError` logs one `WARNING` (no prompt, key
+    or reply text) and returns `None`, and the session runs in **policy-only mode** (§12.3):
+    the locked `gate.yaml` policy is still fully enforced. Non-transient errors still propagate.
+- **Benchmark adapter:** `GateToolsExecutor` reads `architect:` from its policy file and drafts via
+  `draft_contract_or_degrade`. A `None` result binds no contract and does not count as a
+  `contract_failures`; any raised error still denies the episode (§12.5).
+
+### 16.4 Pinned v0.3.0 Part 1 API surface
+- `SecurityContract.max_calls`, `SessionState.tool_allow_counts`, `GateEvent.tool_allow_counts`.
+- Rule id `contract:max-calls` (`gate.units.security.CONTRACT_MAX_CALLS_RULE`).
+- `gate.redaction`: `URL_KEYS`, `sanitize_url`.
+- `gate.architect`: `ArchitectConfig`, `ArchitectUnavailableError`, `draft_contract_or_degrade`,
+  and the `config` keyword of `draft_security_contract`.
+- The optional top-level `architect:` block of `gate.yaml`.
+
+## 17. v0.3.0 Part 2: Multi-Transport PIP Probes & `expr`-Gated Probes
+
+Probes (§7.6) become a unified Policy Information Point interface with three read-only transports,
+and may be gated by a CEL `expr`. The default (`type: "subprocess"`, no `expr`) is unchanged.
+Tests: `tests/test_pip_probes_v030.py` (plus the updated probe case in `tests/test_cel_expr.py`).
+
+### 17.1 Transports (`type`)
+- **Common keys** (all transports): `id`, `match`, `stdin_source`, `timeout_ms` (mandatory,
+  positive `int`), `on_exit_nonzero`, `on_timeout?`, `labels?`, `scope?`, `expr?` (§17.3). Their
+  validation and meaning are those of §7.6: `payload` probes take `ASK` / `DENY`, `result`
+  probes take `TAG` plus `labels` and `scope`.
+- **`type`:** `"subprocess"` (default), `"plugin"` or `"http"`; any other value raises
+  `ValueError`. Keys of another transport are rejected (`argv` only on `subprocess`, `plugin`
+  only on `plugin`, `url` / `headers` / `allow_loopback` only on `http`).
+- **Outcome contract** (shared): every transport yields *pass*, *flagged* or *failed*. Flagged
+  applies `on_exit_nonzero`; failed applies `on_timeout` (default `on_exit_nonzero`). Probes never
+  fail open. `gate.units.probes.ProbeRunner.run(...)` keeps returning `0` (pass), a non-zero `int`
+  (flagged) or `None` (failed).
+- **`subprocess`:** exactly §7.6 (`argv`, `shell=False`, stdin only).
+- **`plugin`** (in-process Python callable):
+  - `plugin: str` (non-empty) names an entry point in the group `gate.probes`
+    (`importlib.metadata.entry_points(group="gate.probes")`, imported into `gate.units.probes` as
+    `entry_points`). The loaded object is called as `fn(data: bytes) -> bool | int`, where `data`
+    is the same stdin encoding as §7.6.
+  - Injection for offline use: `ProbeRunner(plugins=...)` and
+    `SecurityGateUnit(probe_plugins=...)` take a `Mapping[str, Callable[[bytes], bool | int]]`
+    that is consulted before entry points.
+  - Return value: `False` or `0` passes; `True` or a non-zero `int` is flagged (`True` counts as
+    `1`). Anything else (`None`, `str`, `float`, ...) is a failure.
+  - The call runs in a bounded worker-thread pool with `timeout_ms` as the deadline. A timeout, a
+    missing or unloadable plugin, or a raised exception is a failure. A timed-out call cannot be
+    killed; its worker stays busy until it returns, so a hung plugin can only make later calls
+    time out (fail closed).
+- **`http`** (read-only HTTP PIP endpoint):
+  - `url: str`: a fixed `http://` or `https://` URL with a host. It is static, hash-locked policy
+    text (§7.9, §8.3): no event field is ever interpolated into it, and a URL containing `{` or `}`
+    is rejected so it cannot look like a template.
+  - `headers: dict[str, str]` (default empty; names and values must be strings) and
+    `allow_loopback: bool` (default `false`).
+  - **SSRF guard** (at `bind()`, on the literal host; `ValueError` naming the probe, never the
+    headers):
+    - **loopback**, rejected unless `allow_loopback: true`: `localhost`, any `*.localhost`,
+      `127.0.0.0/8`, `::1`, and IPv4-mapped forms of these (`::ffff:127.0.0.1`);
+    - **always rejected**: link-local `169.254.0.0/16` and `fe80::/10` (including IPv4-mapped
+      forms), the unspecified addresses `0.0.0.0` and `::`, the metadata name
+      `metadata.google.internal`, and ambiguous numeric hosts that are not a dotted-quad IPv4
+      literal (`2130706433`, `127.1`, `0x7f000001`).
+    - Hostnames are not resolved at bind time; DNS-based rebinding is out of scope (known limit).
+  - **Request:** `POST url` with the configured headers, redirects never followed, timeout
+    `timeout_ms`, and the JSON body
+    `{"probe_id": <id>, "action": <event.action>, "stdin_source": "payload" | "result",
+    "data": <the stdin bytes decoded as UTF-8>}`.
+  - **Response:** a `2xx` status with a JSON object holding a `bool` `flagged` and/or `match`.
+    Pass iff every present one is `false`; flagged iff one is `true`. Anything else is a failure:
+    a non-`2xx` status (including `3xx` redirects), a timeout or transport error, invalid JSON, a
+    non-object, a missing flag, or a non-`bool` flag.
+  - Injection for offline use: `ProbeRunner(http_client=...)` and
+    `SecurityGateUnit(probe_http_client=...)` take an `httpx.Client`; without one, a short-lived
+    client is created per call.
+
+### 17.2 Shared caching and logging invariants
+- All transports share the per-session in-memory cache keyed by `(probe id, sha256(stdin bytes))`
+  (§7.6). Only pass / flagged results are cached; failures and timeouts are never cached.
+- Logs name only the probe id, the transport, and the error type or HTTP status. They never
+  contain payload or result content, plugin exception messages, response bodies, or `headers`
+  (which may hold credentials).
+
+### 17.3 `expr`-gated probes
+- **Shape and bind:** an optional `expr: str` on any probe, compiled at `bind()` exactly like rule
+  and tagger `expr` (§10.1): errors name `security_unit.probes[i].expr`, and `admitted(...)` /
+  `arg_origin(...)` need `identity_admission.enabled: true` (§14.5, §14.9).
+- **Variables:** those of §10.2 (`action`, `payload`, `session_labels`, `target_labels` of the
+  event's targets), evaluated through the same `ExprInputs` pipeline. `result` stays invisible, also
+  to `result` probes.
+- **Order:** the probe's matchers run first. Only if they match is `expr` evaluated, and only
+  then the transport is invoked:
+  - `false`: the probe is skipped entirely (no process, plugin call or HTTP request, no cache
+    entry);
+  - `true`: the probe runs as usual;
+  - runtime error or non-`bool` result: fail closed without calling the transport. A `payload`
+    probe applies `on_timeout` (reason: the probe's gate could not be evaluated), and a `result`
+    probe stamps its labels. The log names only the probe id and the error type (§10.4).
+- Wave 1 order is unchanged (§10.3): self-protection, rules, `payload` probes (each with its
+  optional gate), then the Security Contract.
+
+### 17.4 Pinned v0.3.0 Part 2 API surface
+- Probe keys `type`, `plugin`, `url`, `headers`, `allow_loopback`, `expr`, and the matching
+  `gate.units.policy.Probe` attributes (`headers` as a tuple of `(name, value)` pairs).
+- `gate.units.probes`: `ProbeRunner(plugins=None, http_client=None)`, the entry-point group
+  `gate.probes`.
+- `SecurityGateUnit(probe_plugins=None, probe_http_client=None)`.
+
+## 18. v0.3.0 Part 3: Ecosystem Interoperability & Enterprise Deployment
+
+All protocol translation lives in `gate.adapters` (`authzen`, `ext_authz`, `gemini`); the core is
+unchanged. Tests: `tests/test_interop_v030.py`.
+
+### 18.1 AuthZEN 1.0 obligations and COAZ-MCP request shapes (`gate.adapters.authzen`)
+- **Session id**, first match wins: a non-empty string `context.session_id`, then
+  `subject.properties.session_id`, then `"authzen:<subject.type>:<subject.id>"` (v0.2 fallback).
+- **Actor:** a non-empty string `context.agent` (the MCP client, e.g. an `azp` claim), else
+  `subject.id` (v0.2).
+- **Action:** if `action.name == "tools/call"` (MCP RPC mapping), the tool name is `resource.id`;
+  otherwise `action.name` itself is the tool name (direct mapping, v0.2).
+- **Payload:**
+  - *Arguments* are the first mapping among `context.arguments` and
+    `resource.properties.arguments`.
+  - With arguments, the payload is the arguments plus every **scalar** (`str`, `int`, `float`,
+    `bool`, `null`) entry of `resource.properties` other than `arguments` whose key the arguments do
+    not already hold (arguments win; nested values are dropped).
+  - Without arguments, the payload is `resource.properties` (v0.2).
+- **`scoped_context`:** `context` without `session_id` and `arguments` (`None` if empty). BLIND
+  units never see it (§3).
+- **Invalid request:** a `tools/call` whose `resource.id` is empty is never evaluated. The
+  response is `decision: false` with `context.verdict = "DENY"`,
+  `rule_id = "authzen:invalid-request"`, and it does not count toward the Loop Breaker.
+- **Obligations** (added to `context`; absent for `ALLOW` and `DENY`):
+  - `ASK`: `"obligations": [{"type": "step_up", "fulfillment": "required", "reason": verdict.reason}]`;
+  - `ESCALATE`: `"obligations": [{"type": "terminate_session", "fulfillment": "required",
+    "reason": verdict.reason}]`.
+  - `decision`, `context.ask`, `context.verdict`, `context.reason`, `context.rule_id` and the other
+    v0.2 fields are unchanged, so v0.2 clients keep working (and keep failing closed on `ASK`).
+- Gateways such as `agentgateway` send the COAZ-MCP default mapping
+  `{"subject": {"type": "user", "id": <sub>}, "resource": {"type": "tool", "id": <tool>},
+  "action": {"name": "tools/call"}, "context": {"agent": <azp>}}`; it is accepted as is.
+
+### 18.2 `extAuthz` endpoint (`gate.adapters.ext_authz`, `POST /ext-authz`)
+- A thin HTTP external-authorization check for gateways in front of MCP servers. The body is one
+  JSON object in either shape:
+  - **tool call:** `{"tool_name": str, "arguments"?: object, "session_id"?: str, "agent"?: str}`
+    (`tool_input` is accepted as an alias of `arguments`);
+  - **MCP JSON-RPC:** `{"jsonrpc": "2.0", "method": str, "params"?: object, ...}`. For
+    `tools/call` the action is `params.name` and the payload `params.arguments`.
+  - **MCP lifecycle and discovery methods** (`initialize`, `ping`, any `notifications/*`,
+    `tools/list`, `prompts/list`, `resources/list`, `resources/templates/list`) are answered
+    `200` / `ALLOW` **without evaluation**: they open no session, never count toward the Loop
+    Breaker, and pass even in a frozen session, so a tainted session can still list tools while
+    every `tools/call` stays gated. Any other method (e.g. `resources/read`) is evaluated with the
+    method name as the action and an empty payload.
+- **Session id**, first match wins: body `session_id`, header `X-Gate-Session-Id`, header
+  `Mcp-Session-Id`, then the shared `"ext-authz:default"`. The actor is body `agent`, else
+  `"ext-authz"`.
+- **Response:**
+  - `ALLOW`: HTTP `200`, header `X-Gate-Decision: ALLOW`, body `{"decision": "ALLOW"}`.
+  - `DENY`, `ASK`, `ESCALATE`: HTTP `403`, header `X-Gate-Decision: <decision>`, header
+    `X-Gate-Rule-Id: <rule_id>` when the verdict has one, and the fixed opaque body
+    `{"error": "Action blocked by GATE security policy."}`. No reason, payload or policy text is
+    returned; the full verdict stays in `audit.jsonl` and the daemon log. A gateway has no native
+    human-approval path, so `ASK` fails closed.
+- **Fail closed:** a body that is not JSON, not an object, names no tool (empty or missing), or has
+  non-object `arguments` gets `403` with `X-Gate-Decision: DENY` and
+  `X-Gate-Rule-Id: ext-authz:invalid-request`, without evaluation.
+- **Recipe:** `recipes/agentgateway/` (`agentgateway.yaml`, `README.md`) runs `agentgateway` in
+  front of an MCP server with an `extAuthz` policy that, for `tools/call` only (`has(mcp.tool)`),
+  POSTs `{"tool_name": mcp.tool.name, "arguments": mcp.tool.arguments,
+  "session_id": default(mcp.sessionId, "")}` to `http://127.0.0.1:8000/ext-authz` and forwards
+  the client's `mcp-session-id` header (`includeRequestHeaders`). `default(...)` never errors on a
+  missing field, and an empty `session_id` falls back to the forwarded header (a single string),
+  so a missing or repeated header can never break the check.
+
+### 18.3 `gate init --managed` (Claude Code enterprise managed settings)
+- `gate init --managed [--daemon-url URL] [--dir DIR] [--force]` writes `gate.yaml` (as `gate init`)
+  and `managed-settings.json`, and **no** `.claude/settings.json` (managed hooks replace project
+  hooks). Without `--managed`, `gate init` is unchanged (§8.6).
+- `--daemon-url` (default `http://127.0.0.1:8000`) must be `http://` or `https://` with a host and
+  no path, query or fragment (a trailing `/` is dropped); anything else is a usage error (exit `2`).
+- Template:
+
+  ```json
+  {
+    "allowManagedHooksOnly": true,
+    "allowedHttpHookUrls": ["<daemon-url>/hook/claude/*"],
+    "env": {"CLAUDE_CODE_DISABLE_FILE_MENTIONS": "1"},
+    "hooks": {
+      "PreToolUse": [{"matcher": "*", "hooks": [{"type": "http",
+        "url": "<daemon-url>/hook/claude/pre-tool", "timeout": 10, "onFailure": "block"}]}],
+      "PostToolUse": [{"matcher": "*", "hooks": [{"type": "http",
+        "url": "<daemon-url>/hook/claude/post-tool", "timeout": 5, "onFailure": "block"}]}]
+    }
+  }
+  ```
+- The overwrite guard covers `gate.yaml` and `managed-settings.json` (exit `1`, nothing written,
+  unless `--force`). The administrator deploys the file to the OS-wide managed-settings location.
+
+### 18.4 Gemini CLI hook adapter (`gate.adapters.gemini`)
+- `POST /hook/gemini/before-tool` (`BeforeTool`) and `POST /hook/gemini/after-tool`
+  (`AfterTool`). Input: `tool_name`, `tool_input` (default `{}`), optional `session_id` (default
+  `"gemini-cli:default"`), `mcp_context`, `cwd`, `tool_response`; other keys are ignored.
+- **Event:** actor `"gemini-cli"`, payload `tool_input`, `scoped_context = {"cwd": ...,
+  "mcp_context": ...}`; `after-tool` adds `result = tool_response` (in memory, probes only).
+- **`before-tool` response** (`to_before_tool_response(verdict)`):
+  - `ALLOW`: `{"decision": "allow"}`;
+  - `DENY`: `{"decision": "deny", "reason": OPAQUE_DENY_REASON}` (the §9.2 fixed text);
+  - `ASK`: `{"decision": "deny", "reason": ASK_DENY_REASON}`, with
+    `ASK_DENY_REASON = "Action requires human approval and was blocked by GATE security
+    policy."`: `BeforeTool` has no native `ask` decision, so `ASK` fails closed;
+  - `ESCALATE`: `{"decision": "deny", "continue": false, "reason": verdict.reason}` (the Loop
+    Breaker message, as Claude's `stopReason`).
+- **`after-tool`** records the post-action ledger entry (taggers and `result` probes run in a
+  worker thread, as for Claude) and returns `{"decision": "allow"}`.
+- **`.gemini/settings.json`** command hooks: `curl -sSf` pipes the hook's stdin JSON to the
+  daemon. `-s` suppresses progress output, `-S` sends errors to stderr only, and `-f` makes HTTP
+  errors exit non-zero without printing an error page. The reply is captured first and printed
+  only on success; on any failure (daemon down, timeout, HTTP error) the command prints
+  `{"decision": "deny", "reason": "GATE daemon unreachable"}` instead. Stdout therefore always
+  holds exactly one JSON object, never partial or HTML text that Gemini CLI could treat as a
+  non-JSON (allowing) reply, so `BeforeTool` fails closed:
+
+  ```json
+  {"hooks": {
+    "BeforeTool": [{"matcher": "*", "hooks": [{"type": "command", "command": "out=$(curl -sSf -m 10 -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:8000/hook/gemini/before-tool) && printf '%s' \"$out\" || echo '{\"decision\": \"deny\", \"reason\": \"GATE daemon unreachable\"}'"}]}],
+    "AfterTool": [{"matcher": "*", "hooks": [{"type": "command", "command": "out=$(curl -sSf -m 5 -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:8000/hook/gemini/after-tool) && printf '%s' \"$out\" || echo '{\"decision\": \"allow\"}'"}]}]
+  }}
+  ```
+
+### 18.5 Pinned v0.3.0 Part 3 API surface
+- `gate.adapters.authzen`: `to_gate_event`, `to_evaluation_response` (obligations), rule id
+  `authzen:invalid-request`.
+- `gate.adapters.ext_authz`: `create_ext_authz_router(scheduler)`; route `POST /ext-authz`;
+  headers `X-Gate-Decision`, `X-Gate-Rule-Id`, `X-Gate-Session-Id`; rule id
+  `ext-authz:invalid-request`.
+- `gate.adapters.gemini`: `GeminiHookInput`, `to_gate_event`, `to_before_tool_response`,
+  `OPAQUE_DENY_REASON`, `ASK_DENY_REASON`, `create_gemini_router(scheduler)`.
+- `gate init --managed` / `--daemon-url`.
+
+## 19. v0.3.0 Part 4: Cryptographic Audit Hardening & OpenTelemetry Span Export
+
+Part 4 makes `audit.jsonl` tamper-evident and lets operators export decisions as OpenTelemetry
+spans. Both are opt-in except the keyed digests (§19.1), which replace plain SHA-256 for
+everyone. Neither feature ever records a raw payload value, a raw URL or query, a secret, a key or
+a label `description`.
+
+### 19.1 Keyed audit digests (`gate.audit`)
+- **Why.** A plain SHA-256 of a short action (`rm -rf /`, a known file path) can be confirmed by
+  hashing guesses. Every digest that `audit.jsonl` derives from event content is therefore keyed
+  HMAC-SHA256:
+  - the subject digest: `subject[0].digest == {"hmac-sha256": <64 hex>}`, the HMAC of the same
+    canonical JSON as before (session id, hook stage, actor, action, payload). No `sha256` entry is
+    written;
+  - the command digest in the audit `target_summary`: `"<program> (cmd hmac-sha256:<12 hex>)"`.
+    The in-memory ledger summary (§7.10) is unchanged.
+- **`event_digest(event, key) -> str`** is the public helper. The same key and event give the same
+  digest; a different key gives a different one.
+- **Key resolution** (`resolve_hmac_key(*, environ, keystore) -> bytes`), first match wins:
+  1. `GATE_AUDIT_HMAC_KEY` (`HMAC_KEY_ENV`): its UTF-8 bytes. Shorter than 32 bytes raises
+     `ValueError` naming the variable (never its value);
+  2. the OS keyring: service `gate-daemon` (`KEYRING_SERVICE`), user `audit-hmac-key`
+     (`HMAC_KEYRING_USER`), same length rule. An unusable keyring counts as "not found";
+  3. an ephemeral 32-byte `secrets.token_bytes` key for this process, with a warning that digests
+     will not be comparable across restarts.
+- The daemon resolves the key once in `create_app`. The key is never logged, written to
+  `audit.jsonl`, printed, or put in an exception message.
+- **Predicate type.** Every statement now uses
+  `predicateType: "https://gate-framework.org/attestations/decision/v1"`
+  (`DECISION_PREDICATE_TYPE`). `_type` stays `https://in-toto.io/Statement/v1`. The predicate keys
+  are unchanged (§7.10).
+
+### 19.2 Configuration (`audit:` and `telemetry:`)
+Both blocks are optional. Omitting them is identical to the defaults, so existing `gate.yaml`
+files need no change.
+
+```yaml
+audit:
+  sign: false                       # default
+  key_env: GATE_AUDIT_SIGNING_KEY   # default: env var holding the PEM private key
+  key_file: null                    # optional path to a PEM private key file
+telemetry:
+  otel_enabled: false               # default
+  service_name: gate-daemon         # default
+```
+
+- **`AuditConfig`** (`gate.audit`) and **`TelemetryConfig`** (`gate.telemetry`) are strict, frozen
+  pydantic models with `extra="forbid"` and `from_config(raw | None)`. `parse_config` validates
+  both at startup and raises `ValueError` on a non-mapping block, an unknown key, a non-boolean
+  flag (`"yes"`, `1`), or an empty `key_env`, `key_file` or `service_name`.
+
+### 19.3 Signed audit log (DSSE + in-toto, Ed25519)
+- **`audit.sign: true`** writes every `audit.jsonl` line as a DSSE envelope:
+  `{"payloadType": "application/vnd.in-toto+json", "payload": <base64 statement>, "signatures":
+  [{"keyid": <hex>, "sig": <base64>}]}`. The payload is the exact in-toto Statement v1 of §19.1.
+- **PAE.** The signature covers `pae(payload_type, payload)` (`gate.audit.pae`), the DSSE v1
+  pre-authentication encoding: `b"DSSEv1 " + len(type) + b" " + type + b" " + len(body) + b" " +
+  body`, lengths being the decimal byte lengths. For example,
+  `pae("http://example.com/HelloWorld", b"hello world") ==
+  b"DSSEv1 29 http://example.com/HelloWorld 11 hello world"`.
+- **Algorithm.** Ed25519 via the `cryptography` package, installed with the optional
+  `gate-daemon[audit-sign]` extra and imported only when signing or verifying. `keyid` is the
+  SHA-256 hex of the raw 32-byte public key.
+- **Signing key source**, first match wins: `key_file` (a PKCS#8 PEM file), then the environment
+  variable named by `key_env` (PEM text), then the OS keyring (service `gate-daemon`, user
+  `audit-signing-key`, PEM text).
+- **Fail-closed bind.** With `sign: true`, `create_app` raises `AuditSigningError` (a
+  `ValueError`) before serving any request if `cryptography` is not importable (the message names
+  the `audit-sign` extra), if no signing key is found (the message contains `signing key`), or if
+  the key is not a valid Ed25519 private key. No message contains key material. The daemon never
+  falls back to unsigned logging.
+- **Keys.** `gate audit-keygen --out-dir DIR [--force]` creates `DIR` and writes
+  `audit-signing.key` (PKCS#8 PEM, mode `0600`) and `audit-signing.pub` (SubjectPublicKeyInfo
+  PEM). It refuses to overwrite either file without `--force`. Keys made with `openssl genpkey
+  -algorithm ed25519` work too.
+- **Hash chain.** Every predicate (signed or not) carries two more keys, so the signature also
+  covers the line's position in the log:
+  - `seq` (int): 1 on the first line of a file, then +1 per line;
+  - `prev_digest` (str | null): `null` on line 1; otherwise `"sha256:<64 hex>"`, the SHA-256 of the
+    previous line **exactly as written** (UTF-8, without its trailing newline; for a signed log,
+    the whole DSSE envelope line).
+  - `AuditSink` continues the chain of an existing file: on first use it reads the file's last
+    line and line count. It serializes writes with a lock.
+- **`gate verify-audit AUDIT_JSONL --public-key PUB_PEM`** checks every line. A line passes only if
+  it is a JSON DSSE envelope with the in-toto payload type, at least one signature whose `keyid`
+  matches and whose Ed25519 signature over the PAE verifies, a payload that is an in-toto
+  Statement v1 with `predicateType` `DECISION_PREDICATE_TYPE`, **and** an intact chain link:
+  - line 1: `seq == 1` and `prev_digest` is `null`;
+  - line N ≥ 2: `prev_digest` equals the SHA-256 of line N−1 as read, and `seq` is the previous
+    line's `seq` + 1. The link is not checked when line N−1 itself failed its signature or format
+    check: that line is already reported, and the break is not counted twice.
+
+  Results:
+  - All lines pass → exit 0, and stdout reports the number of verified lines.
+  - Otherwise → exit 1, with one `line N: <reason>` on stderr for **every** failing line (a
+    tampered payload, a bad or missing signature, a foreign key, an unsigned statement, non-JSON,
+    a broken chain link). An empty log fails.
+  - A deleted middle line is reported on the line that follows the gap; reordered lines and lines
+    spliced in from another log (even one signed with the same key) are reported where they land.
+  - **Known limit.** Truncation strictly from the tail leaves a valid, shorter chain and is not
+    detected. Detecting it needs an external checkpoint (e.g. the latest `seq` and line digest
+    recorded in a transparency log or append-only storage).
+
+### 19.4 OpenTelemetry decision spans (`gate.telemetry`)
+- **Install.** `gate-daemon[otel]` adds `opentelemetry-api` and `opentelemetry-sdk`. OpenTelemetry
+  is imported lazily; core modules never import it.
+- **`build_telemetry(config, *, hmac_key, tracer_provider=None)`** returns a `DecisionTelemetry`
+  with `enabled: bool` and `record(event, verdict, duration_ms)`.
+  - It is a no-op (`enabled is False`) when `otel_enabled` is false, or when no provider is
+    injected and OpenTelemetry is not installed (a warning is logged once).
+  - An injected `tracer_provider` (anything with `get_tracer(name)`) is used as is; tests inject
+    a stub or an SDK `TracerProvider` with an `InMemorySpanExporter`.
+  - Otherwise the global provider is used. If it is the API's default proxy provider, the daemon
+    installs an SDK `TracerProvider` whose resource sets `service.name` to `service_name`, and adds
+    an OTLP exporter when `opentelemetry-exporter-otlp` is installed.
+- **One span per decision.** After every `Scheduler.evaluate`, the scheduler calls
+  `record`, which starts and ends one span named `gate.decision`. It has exactly these attributes:
+
+  | attribute | value |
+  |---|---|
+  | `gate.decision` | `ALLOW` / `ASK` / `DENY` / `ESCALATE` |
+  | `gate.rule_id` | the rule id; omitted when `None` |
+  | `gate.stage` | `verdict.stage` |
+  | `gate.unit` | `verdict.gate_name` |
+  | `gate.duration_ms` | float, as in §7.10 |
+  | `gate.session_id_hash` | HMAC-SHA256 hex of the session id under the §19.1 key |
+
+  Spans never carry the action payload, a URL or query, a command, `verdict.reason`, a label
+  description, the raw session id, or any key.
+- **Failure isolation.** An exception from the tracer is caught and logged with its type only. It
+  never changes, delays or drops the verdict.
+- `create_app(..., tracer_provider=None)` passes the provider through to `build_telemetry`.
+
+### 19.5 Policy Lock lockdown never trusts the tampered policy
+- In lockdown (§7.9, §8.3) the policy file's hash does not match, so its bytes are untrusted. The
+  daemon **never parses it**, not even for `audit:` or `telemetry:`.
+- Lockdown takes audit and telemetry settings only from the trusted process environment:
+  - `GATE_AUDIT_SIGN=1` → `AuditConfig(sign=True)`. The key comes from `GATE_AUDIT_SIGNING_KEY`
+    or the keyring (§19.3); missing or invalid keys fail closed at startup as usual;
+  - `GATE_OTEL_ENABLED=1` → `TelemetryConfig(otel_enabled=True)`.
+  - Otherwise lockdown writes an unsigned, hash-chained local audit log and has no-op telemetry.
+- The same two variables also force signing or spans on for a valid policy. They only ever turn a
+  feature on, never off. Values other than `1` or `true` (case-insensitive) count as unset.
+
+### 19.6 W3C trace context on gateway endpoints
+- When telemetry is enabled, `POST /ext-authz` and `POST /access/v1/evaluation` extract the
+  incoming W3C `traceparent` / `tracestate` headers with `opentelemetry.propagate.extract`. The
+  request's `gate.decision` span then becomes a child of the gateway's span: same trace id, and
+  the parent span id from `traceparent`.
+- **`DecisionTelemetry.trace_context(headers)`** is a context manager the adapters wrap around
+  `Scheduler.evaluate`. When telemetry is disabled, or OpenTelemetry is not installed, it is a
+  `nullcontext`: headers are not read and nothing is imported.
+- A missing or malformed `traceparent` starts a root span, as before. Header values are never
+  copied into span attributes.
+- `create_ext_authz_router(scheduler, *, telemetry=None)` and
+  `create_authzen_router(scheduler, *, telemetry=None)` take the recorder; `create_app` passes it.
+
+### 19.7 Pinned v0.3.0 Part 4 API surface
+- `gate.audit`: `HMAC_KEY_ENV`, `KEYRING_SERVICE`, `HMAC_KEYRING_USER`, `DSSE_PAYLOAD_TYPE`,
+  `DECISION_PREDICATE_TYPE`, `AuditConfig`, `AuditSigningError`, `resolve_hmac_key`,
+  `event_digest`, `pae`.
+- `gate.scheduler`: `AuditSink(path, *, hmac_key=None, signer=None)`;
+  `Scheduler(..., audit_sink=None, telemetry=None)`.
+- `gate.telemetry`: `TelemetryConfig`, `DecisionTelemetry` (`trace_context`), `build_telemetry`.
+- `gate.main`: `AUDIT_SIGN_ENV = "GATE_AUDIT_SIGN"`, `OTEL_ENABLED_ENV = "GATE_OTEL_ENABLED"`.
+- CLI: `gate audit-keygen`, `gate verify-audit`.
+- Tests: `tests/test_audit_telemetry_v030.py`, `tests/test_audit_chain_trace_v030.py`. Updated for the intentional digest change:
+  `tests/helpers.py::assert_in_toto_statement` (`digest["hmac-sha256"]`).

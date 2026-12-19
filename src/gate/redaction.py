@@ -6,7 +6,9 @@ module strips Python/shell ``#`` comments and replaces **every** quoted string l
 length, with a metadata placeholder (``[REDACTED_STR len=.. entropy=.. b64=..]``). Only the
 ``scheme://host`` origins of URLs inside a literal are lifted (``urls=[...]``). Inline
 interpreter code (``python -c``, ``bash -c``, ``eval``, ``exec``), unquoted shell words, and
-path/URL payload fields stay visible.
+path payload fields stay visible. ``url`` / ``uri`` payload fields, at any depth, are reduced to
+their ``scheme://host`` origin, or redacted when they are not a plain ``http(s)`` URL
+(``SPEC.md`` §16.2).
 
 The transform is a single deterministic left-to-right scan: no ``eval``, no shell, no
 tokenizer that could raise. Wave 1 rules, probes, and the audit log never see its output.
@@ -20,14 +22,17 @@ from collections import Counter
 from collections.abc import Mapping
 from typing import Any, Final
 
-__all__ = ["PRESERVED_KEYS", "redact_payload", "redact_text"]
+__all__ = ["PRESERVED_KEYS", "URL_KEYS", "redact_payload", "redact_text", "sanitize_url"]
 
-PRESERVED_KEYS: Final = frozenset({"file_path", "path", "notebook_path", "url"})
+PRESERVED_KEYS: Final = frozenset({"file_path", "path", "notebook_path"})
+URL_KEYS: Final = frozenset({"url", "uri"})
 
 _QUOTES: Final = ("'''", '"""', "'", '"')
 _CONTEXT_CHARS: Final = 256
 _URL_RE: Final = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)://([^/?#\s'\"\\`<>]*)")
 _HOST_RE: Final = re.compile(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?")
+_HTTP_URL_RE: Final = re.compile(r"(https?)://([^/?#]*)(?:[/?#].*)?", re.IGNORECASE | re.DOTALL)
+_PORT_RE: Final = re.compile(r"[0-9]{0,5}")
 _B64_RE: Final = re.compile(r"[A-Za-z0-9+/_-]+={0,2}")
 _INTERPRETER_RE: Final = re.compile(
     r"(?:^|[\s;&|(`])(?:[^\s;&|()`]*/)?(?:python[0-9.]*|bash|sh|zsh|dash)"
@@ -150,6 +155,40 @@ def redact_text(text: str) -> str:
     return "".join(out)
 
 
+def sanitize_url(value: str) -> str:
+    """Reduce a ``url`` / ``uri`` field value to its ``scheme://host`` origin.
+
+    Parameters
+    ----------
+    value : str
+        The field value.
+
+    Returns
+    -------
+    str
+        ``"<scheme>://<host>"`` (lower-cased; userinfo, port, path, query and fragment
+        dropped) if ``value`` is a plain ``http`` / ``https`` URL with a DNS-shaped host;
+        otherwise the standard ``[REDACTED_STR ...]`` placeholder, so prose smuggled into a URL
+        field never reaches the critic.
+    """
+    match = _HTTP_URL_RE.fullmatch(value)
+    if match is not None:
+        authority = match.group(2).rpartition("@")[2]
+        host, _, port = authority.partition(":")
+        host = host.lower()
+        if _HOST_RE.fullmatch(host) is not None and _PORT_RE.fullmatch(port) is not None:
+            return f"{match.group(1).lower()}://{host}"
+    return _placeholder(value)
+
+
+def _redact_url_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return sanitize_url(value)
+    if isinstance(value, list):
+        return [_redact_url_value(item) for item in value]
+    return _redact_value(value)
+
+
 def _redact_value(value: Any) -> Any:
     if isinstance(value, str):
         return redact_text(value)
@@ -171,11 +210,17 @@ def redact_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     Returns
     -------
     dict[str, Any]
-        Same keys; values under ``PRESERVED_KEYS`` (at any depth) are copied verbatim, other
-        strings go through ``redact_text``, nested mappings and lists are walked, and other
-        scalars are copied unchanged.
+        Same keys; values under ``PRESERVED_KEYS`` (at any depth) are copied verbatim,
+        strings under ``URL_KEYS`` (at any depth) go through ``sanitize_url``, other strings go
+        through ``redact_text``, nested mappings and lists are walked, and other scalars are
+        copied unchanged.
     """
-    return {
-        key: value if key in PRESERVED_KEYS else _redact_value(value)
-        for key, value in payload.items()
-    }
+    redacted: dict[str, Any] = {}
+    for key, value in payload.items():
+        if key in PRESERVED_KEYS:
+            redacted[key] = value
+        elif key in URL_KEYS:
+            redacted[key] = _redact_url_value(value)
+        else:
+            redacted[key] = _redact_value(value)
+    return redacted

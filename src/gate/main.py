@@ -6,7 +6,11 @@ Run with ``python -m gate.main`` or
 ``GATE_POLICY_SHA256`` enables the Policy Lock: if it does not match the
 SHA-256 of the policy file, the daemon starts in lockdown and denies every
 action (``SPEC.md`` §7.9). Without the variable, a sibling ``.gate.lock`` written
-by ``gate lock`` is checked instead (``SPEC.md`` §8.3).
+by ``gate lock`` is checked instead (``SPEC.md`` §8.3). The optional ``audit:`` and
+``telemetry:`` blocks enable signed audit lines and decision spans (``SPEC.md`` §19);
+``GATE_AUDIT_HMAC_KEY`` keys the audit digests.
+In lockdown the policy file is never parsed; only ``GATE_AUDIT_SIGN=1`` and
+``GATE_OTEL_ENABLED=1`` (trusted process environment) can then enable signing or spans.
 """
 
 from __future__ import annotations
@@ -26,13 +30,21 @@ from fastapi import FastAPI
 from gate import __version__
 from gate.adapters.authzen import create_authzen_router
 from gate.adapters.claude import ALLOW_MODES, AllowMode, create_claude_router
+from gate.adapters.ext_authz import create_ext_authz_router
+from gate.adapters.gemini import create_gemini_router
+from gate.architect import ArchitectConfig
+from gate.audit import AuditConfig, load_signer, resolve_hmac_key
 from gate.presets import resolve_extends
-from gate.scheduler import Scheduler
+from gate.scheduler import AuditSink, Scheduler
+from gate.telemetry import TelemetryConfig, build_telemetry
 from gate.unit import GateUnit
 from gate.units.lockdown import PolicyLockUnit
 from gate.units.security import SecurityGateUnit, SecurityPolicy
 
 POLICY_DIGEST_ENV: Final = "GATE_POLICY_SHA256"
+AUDIT_SIGN_ENV: Final = "GATE_AUDIT_SIGN"
+OTEL_ENABLED_ENV: Final = "GATE_OTEL_ENABLED"
+_TRUE_VALUES: Final = frozenset({"1", "true"})
 LOCKFILE_NAME: Final = ".gate.lock"
 LOCKFILE_VERSION: Final = 1
 _DIGEST_RE: Final = re.compile(r"[0-9a-f]{64}")
@@ -95,6 +107,9 @@ def parse_config(raw: bytes, source: str = "gate.yaml") -> dict[str, Any]:
         raise ValueError("loop_breaker.max_denials must be a positive integer")
     if data.get("allow_mode", "passthrough") not in ALLOW_MODES:
         raise ValueError(f"allow_mode must be one of {list(ALLOW_MODES)}")
+    ArchitectConfig.from_config(data.get("architect"))
+    AuditConfig.from_config(data.get("audit"))
+    TelemetryConfig.from_config(data.get("telemetry"))
     return data
 
 
@@ -209,11 +224,27 @@ def policy_lock_violation(raw: bytes, lockfile: Path | None = None) -> str | Non
     )
 
 
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in _TRUE_VALUES
+
+
+def _with_env_overrides(
+    audit_config: AuditConfig, telemetry_config: TelemetryConfig
+) -> tuple[AuditConfig, TelemetryConfig]:
+    """Apply ``GATE_AUDIT_SIGN`` / ``GATE_OTEL_ENABLED``; they only ever turn a feature on."""
+    if _env_flag(AUDIT_SIGN_ENV) and not audit_config.sign:
+        audit_config = audit_config.model_copy(update={"sign": True})
+    if _env_flag(OTEL_ENABLED_ENV) and not telemetry_config.otel_enabled:
+        telemetry_config = telemetry_config.model_copy(update={"otel_enabled": True})
+    return audit_config, telemetry_config
+
+
 def create_app(
     *,
     config_path: Path | None = None,
     audit_path: Path | None = None,
     http_client: httpx.AsyncClient | None = None,
+    tracer_provider: Any = None,
 ) -> FastAPI:
     """Create the ``gate-daemon`` FastAPI application.
 
@@ -225,17 +256,23 @@ def create_app(
         ``audit.jsonl`` location (default: ``$GATE_AUDIT_PATH`` or ``./audit.jsonl``).
     http_client : httpx.AsyncClient or None
         Optional client for Blind Critic calls.
+    tracer_provider : Any
+        Optional OpenTelemetry tracer provider for decision spans (``SPEC.md`` §19.4);
+        used only when ``telemetry.otel_enabled`` is true.
 
     Returns
     -------
     FastAPI
-        Application with the Claude Code and AuthZEN adapters mounted.
+        Application with the Claude Code, AuthZEN, ``extAuthz`` and Gemini CLI adapters
+        mounted.
 
     Raises
     ------
     ValueError
-        If the policy file is invalid (validated eagerly at startup). A Policy
-        Lock mismatch does not raise: the app starts in lockdown instead.
+        If the policy file is invalid (validated eagerly at startup), or
+        ``audit.sign`` is true but signing cannot be set up (``AuditSigningError``,
+        fail closed). A Policy Lock mismatch does not raise: the app starts in
+        lockdown instead.
     """
     config_path = config_path or Path(os.environ.get("GATE_CONFIG", "gate.yaml"))
     audit_path = audit_path or Path(os.environ.get("GATE_AUDIT_PATH", "audit.jsonl"))
@@ -244,8 +281,11 @@ def create_app(
     allow_mode: AllowMode = "passthrough"
     units: list[GateUnit]
     unit_configs: dict[str, Mapping[str, Any]]
+    audit_config, telemetry_config = AuditConfig(), TelemetryConfig()
     lockdown_reason = policy_lock_violation(raw, config_path.parent / LOCKFILE_NAME)
     if lockdown_reason is not None:
+        # The bytes failed the Policy Lock: never parse them, not even for audit/telemetry.
+        # Only the trusted process environment can enable signing or spans (SPEC.md §19.5).
         lock = PolicyLockUnit(lockdown_reason)
         units, unit_configs = [lock], {lock.name: {}}
         policy_version, max_denials = lock.policy_version, 3
@@ -259,19 +299,30 @@ def create_app(
         unit = SecurityGateUnit(policy_version=policy_version, http_client=http_client)
         units, unit_configs = [unit], {unit.name: security_config}
         max_denials = config.get("loop_breaker", {}).get("max_denials", 3)
+        audit_config = AuditConfig.from_config(config.get("audit"))
+        telemetry_config = TelemetryConfig.from_config(config.get("telemetry"))
 
+    audit_config, telemetry_config = _with_env_overrides(audit_config, telemetry_config)
+    signer = load_signer(audit_config)  # raises AuditSigningError: fail closed
+    hmac_key = resolve_hmac_key()
+    telemetry = build_telemetry(
+        telemetry_config, hmac_key=hmac_key, tracer_provider=tracer_provider
+    )
     scheduler = Scheduler(
         units=units,
         unit_configs=unit_configs,
         max_denials=max_denials,
         policy_version=policy_version,
-        audit_path=audit_path,
+        audit_sink=AuditSink(audit_path, hmac_key=hmac_key, signer=signer),
+        telemetry=telemetry,
     )
 
     app = FastAPI(title="gate-daemon", version=__version__)
     app.state.scheduler = scheduler
     app.include_router(create_claude_router(scheduler, allow_mode=allow_mode))
-    app.include_router(create_authzen_router(scheduler))
+    app.include_router(create_authzen_router(scheduler, telemetry=telemetry))
+    app.include_router(create_ext_authz_router(scheduler, telemetry=telemetry))
+    app.include_router(create_gemini_router(scheduler))
     return app
 
 

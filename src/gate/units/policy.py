@@ -1,7 +1,8 @@
 """Validated ``security_unit`` policy: labels, taggers, rules, and probes.
 
 See ``SPEC.md`` §7.2-§7.6, §8.1-§8.2 (v0.2.1 exclusions and reserved preset
-ids) and §10 (v0.2.3 CEL ``expr`` conditions, compiled here at bind time).
+ids), §10 (v0.2.3 CEL ``expr`` conditions, compiled here at bind time) and §17 (v0.3.0
+probe transports, their SSRF guard, and probe ``expr`` gates).
 Parsing is strict: unknown keys, removed v0.1 keys, undeclared labels,
 reserved ``gate.`` ids, duplicate ids, and invalid expressions all raise
 ``ValueError`` so that a malformed policy fails loudly instead of silently
@@ -10,10 +11,12 @@ weakening enforcement.
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal, TypeVar
+from urllib.parse import urlsplit
 
 from gate.identity import (
     DEFAULT_IDENTITY_KEYS,
@@ -31,6 +34,7 @@ from gate.units.expressions import CompiledExpr, compile_expr
 RuleDecision = Literal["ASK", "DENY"]
 ProbeAction = Literal["ASK", "DENY", "TAG"]
 StdinSource = Literal["result", "payload"]
+ProbeType = Literal["subprocess", "plugin", "http"]
 Scope = Literal["session", "resource"]
 _T = TypeVar("_T")
 
@@ -89,8 +93,24 @@ _PROBE_KEYS: Final = frozenset(
         "on_timeout",
         "labels",
         "scope",
+        "type",
+        "plugin",
+        "url",
+        "headers",
+        "allow_loopback",
+        "expr",
     }
 )
+_PROBE_TYPES: Final[tuple[ProbeType, ...]] = ("subprocess", "plugin", "http")
+#: Keys owned by one transport (``SPEC.md`` §17.1); every other transport rejects them.
+_TRANSPORT_KEYS: Final[Mapping[ProbeType, frozenset[str]]] = {
+    "subprocess": frozenset({"argv"}),
+    "plugin": frozenset({"plugin"}),
+    "http": frozenset({"url", "headers", "allow_loopback"}),
+}
+_METADATA_HOSTS: Final = frozenset({"metadata.google.internal"})
+_AMBIGUOUS_NUMERIC_HOST: Final = re.compile(r"[0-9.]+|0x[0-9a-f.x]*", re.IGNORECASE)
+_HEADER_NAME_RE: Final = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
 _SCOPES: Final = frozenset({"session", "resource"})
 
 
@@ -239,7 +259,7 @@ class Rule:
 
 @dataclass(frozen=True, slots=True)
 class Probe:
-    """Deterministic read-only subprocess check (Policy Information Point).
+    """Deterministic read-only check (Policy Information Point, ``SPEC.md`` §7.6, §17).
 
     Attributes
     ----------
@@ -248,7 +268,7 @@ class Probe:
     matchers : tuple[Matcher, ...]
         Alternatives selecting the events the probe inspects.
     argv : tuple[str, ...]
-        Static command line, executed with ``shell=False``.
+        Static command line, executed with ``shell=False`` (``subprocess`` only, else empty).
     stdin_source : StdinSource
         ``payload`` (Wave 1) or ``result`` (post-action tagging).
     timeout_ms : int
@@ -261,6 +281,18 @@ class Probe:
         Labels applied by ``TAG`` (``result`` probes).
     scopes : frozenset[str]
         Scopes for ``TAG`` (``result`` probes).
+    type : ProbeType
+        Transport: ``subprocess`` (default), ``plugin`` or ``http``.
+    plugin : str or None
+        Entry-point name in the ``gate.probes`` group (``plugin`` only).
+    url : str or None
+        Fixed, SSRF-checked PIP endpoint (``http`` only).
+    headers : tuple[tuple[str, str], ...]
+        Request headers as ``(name, value)`` pairs (``http`` only; never logged).
+    allow_loopback : bool
+        Whether a loopback ``url`` host is allowed (``http`` only).
+    expr : CompiledExpr or None
+        Optional gate evaluated after the matchers and before the transport.
     """
 
     id: str
@@ -272,6 +304,12 @@ class Probe:
     on_timeout: ProbeAction
     labels: tuple[str, ...] = ()
     scopes: frozenset[str] = frozenset()
+    type: ProbeType = "subprocess"
+    plugin: str | None = None
+    url: str | None = None
+    headers: tuple[tuple[str, str], ...] = ()
+    allow_loopback: bool = False
+    expr: CompiledExpr | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -386,6 +424,80 @@ def _compile_regex(pattern: Any, where: str) -> re.Pattern[str]:
         return re.compile(pattern)
     except re.error as exc:
         raise ValueError(f"{where} is not a valid regex: {exc}") from exc
+
+
+def _probe_type(raw: Any, where: str) -> ProbeType:
+    for probe_type in _PROBE_TYPES:
+        if raw == probe_type:
+            return probe_type
+    raise ValueError(f"{where} must be one of {list(_PROBE_TYPES)}")
+
+
+def _probe_argv(raw: Any, where: str) -> tuple[str, ...]:
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"{where}.argv must be a non-empty list of strings (no shell)")
+    if not all(isinstance(arg, str) for arg in raw) or not raw[0]:
+        raise ValueError(f"{where}.argv must contain only strings")
+    return tuple(raw)
+
+
+def _probe_headers(raw: Any, where: str) -> tuple[tuple[str, str], ...]:
+    """Validate ``headers``; error messages name header keys at most, never values."""
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{where} must be a mapping of strings")
+    headers: list[tuple[str, str]] = []
+    for name, value in raw.items():
+        if not isinstance(name, str) or not _HEADER_NAME_RE.fullmatch(name):
+            raise ValueError(f"{where} has an invalid header name")
+        if not isinstance(value, str) or any(ch in value for ch in "\r\n\0"):
+            raise ValueError(f"{where}[{name!r}] must be a single-line string")
+        headers.append((name, value))
+    return tuple(headers)
+
+
+def _probe_url(raw: Any, where: str, allow_loopback: bool) -> str:
+    """Validate a fixed ``http`` probe URL and apply the SSRF guard (``SPEC.md`` §17.1)."""
+    if not isinstance(raw, str) or not raw:
+        raise ValueError(f"{where} is required for an http probe")
+    if "{" in raw or "}" in raw:
+        raise ValueError(f"{where} must be a fixed URL (no templates or interpolation)")
+    try:
+        parts = urlsplit(raw)
+        host = parts.hostname
+        _ = parts.port  # raises ValueError on an invalid port
+    except ValueError:
+        raise ValueError(f"{where} is not a valid URL") from None
+    if parts.scheme not in ("http", "https") or not host:
+        raise ValueError(f"{where} must be an http:// or https:// URL with a host")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError(f"{where} must not carry credentials (use headers)")
+    risk = _host_risk(host.rstrip(".").lower())
+    if risk == "blocked":
+        raise ValueError(
+            f"{where}: link-local, metadata, unspecified or ambiguous hosts are never allowed"
+        )
+    if risk == "loopback" and not allow_loopback:
+        raise ValueError(f"{where}: loopback hosts need allow_loopback: true")
+    return raw
+
+
+def _host_risk(host: str) -> Literal["ok", "loopback", "blocked"]:
+    """Classify a literal URL host for the SSRF guard (no DNS resolution)."""
+    if host in _METADATA_HOSTS:
+        return "blocked"
+    if host == "localhost" or host.endswith(".localhost"):
+        return "loopback"
+    try:
+        address: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(host)
+    except ValueError:
+        return "blocked" if _AMBIGUOUS_NUMERIC_HOST.fullmatch(host) else "ok"
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    if address.is_link_local or address.is_unspecified:
+        return "blocked"
+    if address.is_loopback:
+        return "loopback"
+    return "ok"
 
 
 def _mapping(raw: Any, where: str, allowed: frozenset[str]) -> Mapping[str, Any]:
@@ -684,11 +796,33 @@ class _Parser:
     def _parse_probe(self, raw: Any, where: str) -> Probe:
         spec = _mapping(raw, where, _PROBE_KEYS)
         probe_id = self._id(spec, where)
-        argv = spec.get("argv")
-        if not isinstance(argv, list) or not argv:
-            raise ValueError(f"{where}.argv must be a non-empty list of strings (no shell)")
-        if not all(isinstance(arg, str) for arg in argv) or not argv[0]:
-            raise ValueError(f"{where}.argv must contain only strings")
+        probe_type = _probe_type(spec.get("type", "subprocess"), f"{where}.type")
+        foreign = sorted(
+            key
+            for other, keys in _TRANSPORT_KEYS.items()
+            if other != probe_type
+            for key in keys
+            if key in spec
+        )
+        if foreign:
+            raise ValueError(f"{where}: keys {foreign} are not allowed on a {probe_type} probe")
+        argv: tuple[str, ...] = ()
+        plugin: str | None = None
+        url: str | None = None
+        headers: tuple[tuple[str, str], ...] = ()
+        allow_loopback = False
+        if probe_type == "subprocess":
+            argv = _probe_argv(spec.get("argv"), where)
+        elif probe_type == "plugin":
+            plugin = spec.get("plugin")
+            if not isinstance(plugin, str) or not plugin.strip():
+                raise ValueError(f"{where}.plugin must be a non-empty entry-point name")
+        else:
+            allow_loopback = spec.get("allow_loopback", False)
+            if not isinstance(allow_loopback, bool):
+                raise ValueError(f"{where}.allow_loopback must be a boolean")
+            url = _probe_url(spec.get("url"), f"{where}.url", allow_loopback)
+            headers = _probe_headers(spec.get("headers", {}), f"{where}.headers")
         timeout_ms = spec.get("timeout_ms")
         if not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) or timeout_ms <= 0:
             raise ValueError(f"{where}.timeout_ms is required and must be a positive integer")
@@ -712,13 +846,19 @@ class _Parser:
         return Probe(
             id=probe_id,
             matchers=self._matchers(spec.get("match"), f"{where}.match"),
-            argv=tuple(argv),
+            argv=argv,
             stdin_source="payload" if source == "payload" else "result",
             timeout_ms=timeout_ms,
             on_exit_nonzero=on_exit,
             on_timeout=on_timeout,
             labels=labels,
             scopes=scopes,
+            type=probe_type,
+            plugin=plugin,
+            url=url,
+            headers=headers,
+            allow_loopback=allow_loopback,
+            expr=self._expr(spec, where),
         )
 
     @staticmethod

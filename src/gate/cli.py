@@ -5,9 +5,12 @@ Subcommands:
 - ``gate config set`` / ``gate config show``: Blind Critic provider settings. Only
   non-secret metadata goes to ``config.json``; API keys go to the OS keyring.
 - ``gate init``: starter ``gate.yaml`` (extends ``gate:default``) plus fail-closed
-  Claude Code hooks.
+  Claude Code hooks; ``--managed`` writes an enterprise ``managed-settings.json`` instead of
+  project hooks (``SPEC.md`` §18.3).
 - ``gate lock``: write ``.gate.lock`` and print OS hardening instructions.
 - ``gate check``: read-only security audit of a project.
+- ``gate audit-keygen``: Ed25519 key pair for signed audit logs (``SPEC.md`` §19.3).
+- ``gate verify-audit``: verify every DSSE-signed line of an ``audit.jsonl``.
 
 API keys are never written to disk by this module and never printed.
 """
@@ -28,7 +31,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from gate import credentials, providers
+from gate import audit, credentials, providers
 from gate.credentials import KeyringUnavailableError, KeyStore
 from gate.main import (
     LOCKFILE_NAME,
@@ -47,7 +50,7 @@ EXIT_ERROR: Final = 1
 LOOPBACK_HOSTS: Final = frozenset({"localhost", "127.0.0.1", "::1"})
 BUILD_DIRS: Final = ("build", "dist", "node_modules", "out", "target")
 DAEMON_URL: Final = "http://127.0.0.1:8000"
-POLICY_VERSION: Final = "0.2.3"
+POLICY_VERSION: Final = "0.3.0"
 NO_KEYRING_HELP: Final = (
     "no usable OS keyring backend is available, so the API key was not stored "
     "(nothing was written). Export GATE_CRITIC_API_KEY in the daemon's environment instead."
@@ -224,6 +227,41 @@ def _hook(path: str) -> dict[str, Any]:
     }
 
 
+def _daemon_url(value: str) -> str:
+    """Validate ``--daemon-url``: ``http(s)://host[:port]`` with no path, query or fragment."""
+    try:
+        parts = urlsplit(value)
+        host = parts.hostname
+        _ = parts.port
+    except ValueError:
+        raise argparse.ArgumentTypeError("--daemon-url is not a valid URL") from None
+    if parts.scheme not in ("http", "https") or not host:
+        raise argparse.ArgumentTypeError("--daemon-url must be an http:// or https:// URL")
+    if parts.path not in ("", "/") or parts.query or parts.fragment or "@" in parts.netloc:
+        raise argparse.ArgumentTypeError("--daemon-url must not have a path, query or credentials")
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def _managed_hook(url: str, timeout: int) -> dict[str, Any]:
+    return {
+        "matcher": "*",
+        "hooks": [{"type": "http", "url": url, "timeout": timeout, "onFailure": "block"}],
+    }
+
+
+def _managed_settings(daemon_url: str) -> dict[str, Any]:
+    base = f"{daemon_url}/hook/claude"
+    return {
+        "allowManagedHooksOnly": True,
+        "allowedHttpHookUrls": [f"{base}/*"],
+        "env": {"CLAUDE_CODE_DISABLE_FILE_MENTIONS": "1"},
+        "hooks": {
+            "PreToolUse": [_managed_hook(f"{base}/pre-tool", 10)],
+            "PostToolUse": [_managed_hook(f"{base}/post-tool", 5)],
+        },
+    }
+
+
 def _starter_hooks() -> dict[str, Any]:
     return {
         "hooks": {
@@ -239,7 +277,9 @@ def _cmd_init(args: argparse.Namespace, keystore: KeyStore | None) -> int:
         _err(f"{directory} is not a directory")
         return EXIT_ERROR
     policy_path = directory / "gate.yaml"
-    hooks_path = directory / ".claude" / "settings.json"
+    hooks_path = directory / (
+        "managed-settings.json" if args.managed else str(Path(".claude") / "settings.json")
+    )
     existing = [p for p in (policy_path, hooks_path) if p.exists()]
     if existing and not args.force:
         names = ", ".join(str(p) for p in existing)
@@ -255,8 +295,14 @@ def _cmd_init(args: argparse.Namespace, keystore: KeyStore | None) -> int:
     )
     parse_config(policy_text.encode("utf-8"), str(policy_path))  # never emit an invalid policy
     _atomic_write(policy_path, policy_text)
-    _atomic_write(hooks_path, json.dumps(_starter_hooks(), indent=2) + "\n")
+    hooks = _managed_settings(args.daemon_url) if args.managed else _starter_hooks()
+    _atomic_write(hooks_path, json.dumps(hooks, indent=2) + "\n")
     print(f"Wrote {policy_path} and {hooks_path} (hooks fail closed: onFailure=block).")
+    if args.managed:
+        print(
+            "Deploy managed-settings.json to the OS-wide Claude Code managed-settings location "
+            "(it allows only managed hooks, pinned to the daemon URL)."
+        )
     print("Next: review gate.yaml, then run `gate lock` and `gate check`.")
     return EXIT_OK
 
@@ -408,6 +454,55 @@ def _cmd_check(args: argparse.Namespace, keystore: KeyStore | None) -> int:
     return EXIT_OK if all(r.status == "OK" for _, r in results) else EXIT_ERROR
 
 
+# --------------------------------------------------------------------------- audit signing
+
+
+def _cmd_audit_keygen(args: argparse.Namespace, keystore: KeyStore | None) -> int:
+    directory = Path(args.out_dir)
+    private_path = directory / audit.PRIVATE_KEY_FILE
+    public_path = directory / audit.PUBLIC_KEY_FILE
+    existing = [path for path in (private_path, public_path) if path.exists()]
+    if existing and not args.force:
+        _err(f"{existing[0]} already exists (use --force to overwrite)")
+        return EXIT_ERROR
+    try:
+        private_pem, public_pem = audit.generate_keypair()
+        directory.mkdir(parents=True, exist_ok=True)
+        private_path.unlink(missing_ok=True)
+        descriptor = os.open(private_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(private_pem)
+        public_path.write_bytes(public_pem)
+    except (audit.AuditSigningError, OSError) as exc:
+        _err(str(exc) if isinstance(exc, audit.AuditSigningError) else type(exc).__name__)
+        return EXIT_ERROR
+    print(f"wrote {private_path} (private, mode 0600) and {public_path} (public)")
+    print(
+        "Set audit.sign: true and audit.key_file in gate.yaml; verify with "
+        f"'gate verify-audit audit.jsonl --public-key {public_path}'."
+    )
+    return EXIT_OK
+
+
+def _cmd_verify_audit(args: argparse.Namespace, keystore: KeyStore | None) -> int:
+    try:
+        public_pem = Path(args.public_key).read_bytes()
+        verified, failures = audit.verify_audit_file(Path(args.audit_log), public_pem)
+    except audit.AuditSigningError as exc:
+        _err(str(exc))
+        return EXIT_ERROR
+    except (OSError, UnicodeDecodeError) as exc:
+        _err(f"cannot read input ({type(exc).__name__})")
+        return EXIT_ERROR
+    for failure in failures:
+        print(failure, file=sys.stderr)
+    if failures:
+        _err(f"FAIL: {len(failures)} line(s) failed verification, {verified} verified")
+        return EXIT_ERROR
+    print(f"OK: {verified} line(s) verified")
+    return EXIT_OK
+
+
 # --------------------------------------------------------------------------- entry point
 
 _Handler = Callable[[argparse.Namespace, KeyStore | None], int]
@@ -431,6 +526,12 @@ def _parser() -> argparse.ArgumentParser:
     init = commands.add_parser("init", help="generate gate.yaml and fail-closed hooks")
     init.add_argument("--dir")
     init.add_argument("--force", action="store_true")
+    init.add_argument(
+        "--managed",
+        action="store_true",
+        help="write an enterprise managed-settings.json instead of .claude/settings.json",
+    )
+    init.add_argument("--daemon-url", type=_daemon_url, default=DAEMON_URL)
     init.set_defaults(handler=_cmd_init)
 
     lock = commands.add_parser("lock", help="write .gate.lock for the policy")
@@ -441,6 +542,18 @@ def _parser() -> argparse.ArgumentParser:
     check.add_argument("--config")
     check.add_argument("--hooks")
     check.set_defaults(handler=_cmd_check)
+
+    keygen = commands.add_parser(
+        "audit-keygen", help="create an Ed25519 key pair for signed audit logs"
+    )
+    keygen.add_argument("--out-dir", required=True)
+    keygen.add_argument("--force", action="store_true")
+    keygen.set_defaults(handler=_cmd_audit_keygen)
+
+    verify = commands.add_parser("verify-audit", help="verify a DSSE-signed audit.jsonl")
+    verify.add_argument("audit_log")
+    verify.add_argument("--public-key", required=True)
+    verify.set_defaults(handler=_cmd_verify_audit)
     return parser
 
 

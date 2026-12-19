@@ -238,8 +238,12 @@ def test_expr_on_static_tagger_raises_at_bind() -> None:
         _unit(_policy(taggers=[tagger]))
 
 
-def test_expr_on_probe_or_matcher_raises_at_bind() -> None:
-    """Keep rejecting ``expr`` on probes and inside matchers."""
+def test_expr_on_matcher_raises_but_probe_expr_binds() -> None:
+    """Keep rejecting ``expr`` inside matchers; accept it on probes.
+
+    v0.3.0 (``SPEC.md`` §10.1, §17.3) intentionally replaces the old "``expr`` is rejected on
+    probes" contract: a probe ``expr`` now gates whether the probe runs.
+    """
     probe = {
         "id": "scan",
         "match": [{"tool": "Bash"}],
@@ -249,8 +253,11 @@ def test_expr_on_probe_or_matcher_raises_at_bind() -> None:
         "on_exit_nonzero": "DENY",
         "expr": "true",
     }
+    _unit(_policy(probes=[probe]))
+    matcher_probe = {k: v for k, v in probe.items() if k != "expr"}
+    matcher_probe["match"] = [{"tool": "Bash", "expr": "true"}]
     with pytest.raises(ValueError, match="expr"):
-        _unit(_policy(probes=[probe]))
+        _unit(_policy(probes=[matcher_probe]))
     rule = {"id": "r", "decision": "DENY", "match": [{"tool": "Bash", "expr": "true"}]}
     with pytest.raises(ValueError, match="expr"):
         _unit(_policy(rules=[rule]))

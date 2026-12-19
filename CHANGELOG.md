@@ -5,6 +5,40 @@ All notable changes to `gate-daemon` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-15
+
+### Added
+
+- **Per-tool `max_calls`** in `SecurityContract` (rule `contract:max-calls`), counted on final `ALLOW` verdicts per session.
+- **Configurable Architect resilience:** an optional `architect:` block (`max_retries`, `retry_backoff_ms`, `timeout_s`, `on_failure: deny | policy_only`).
+- **Multi-transport PIP probes:** `subprocess`, in-process `plugin` (entry-point group `gate.probes`) and read-only `http` probes behind one cached, timeout-bounded interface, plus `expr`-gated probes that run only when their CEL condition holds.
+- **Gateway and agent interop:**
+  - AuthZEN 1.0 Obligations for `ASK` / `ESCALATE` and COAZ-MCP request shapes on `/access/v1/evaluation`;
+  - `POST /ext-authz` for HTTP external-authorization gateways (MCP lifecycle methods pass unevaluated), with the `recipes/agentgateway/` recipe;
+  - `gate init --managed` (Claude Code `managed-settings.json`);
+  - Gemini CLI `BeforeTool` / `AfterTool` hooks (`/hook/gemini/before-tool`, `/hook/gemini/after-tool`).
+- **Signed audit logs:** optional `audit:` block; with `audit.sign: true` every line is an Ed25519-signed DSSE envelope around an `in-toto` Statement v1. New `gate audit-keygen` and `gate verify-audit` commands. Optional extra `gate-daemon[audit-sign]`.
+- **OpenTelemetry decision spans:** optional `telemetry:` block and `gate-daemon[otel]` extra. One metadata-only `gate.decision` span per decision, nested under an incoming W3C `traceparent` on `/ext-authz` and `/access/v1/evaluation`.
+
+### Changed
+
+- **Audit log format (breaking for log consumers):**
+  - the subject digest key is now `hmac-sha256` (keyed) instead of `sha256`, and command digests in `target_summary` read `cmd hmac-sha256:…`;
+  - every predicate adds `seq` (1-based) and `prev_digest` (`null`, then `sha256:<hex>` of the previous line), forming a hash chain;
+  - `predicateType` is now `https://gate-framework.org/attestations/decision/v1`.
+- The audit HMAC key comes from `GATE_AUDIT_HMAC_KEY`, then the OS keyring, then an ephemeral per-process key (digests then differ across restarts).
+- Nested `url` / `uri` fields in critic payloads are reduced to `scheme://host` (previously only top-level `url` was sanitized).
+- `gate init` writes `policy_version: "0.3.0"`.
+
+### Security
+
+- **Tamper-evident audit:** `gate verify-audit` reports every tampered, unsigned, foreign-key, deleted, reordered or spliced line. Truncation strictly from the tail still needs an external checkpoint.
+- **Fail-closed signing bind:** with `audit.sign: true`, the daemon refuses to start if `cryptography` is missing or the signing key is absent or invalid. Keys are never logged or written.
+- **Policy-Lock lockdown trust boundary:** a hash-mismatched `gate.yaml` is never parsed, not even for `audit:` / `telemetry:`. In lockdown, signing and spans come only from `GATE_AUDIT_SIGN` / `GATE_OTEL_ENABLED`.
+- **SSRF guard on HTTP probes** (checked on the literal URL host when the policy loads; no DNS resolution): link-local, unspecified, cloud-metadata and ambiguous numeric hosts are always refused; loopback needs `allow_loopback: true`; URLs must be fixed (no templates) and carry no credentials. Probe headers and payload or result content are never logged.
+- **Metadata-only spans:** no payload values, URLs, commands, reasons, label descriptions, raw session ids or keys. Tracer failures never change a verdict.
+- **Fail-closed transports:** malformed AuthZEN / `ext-authz` requests are denied unevaluated, and Gemini CLI `BeforeTool` denies when the daemon is unreachable.
+
 ## [0.2.3] - 2026-12-15
 
 ### Added

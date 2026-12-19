@@ -8,8 +8,10 @@ denies runs Wave 2 critics concurrently. The final decision is the most
 restrictive one (``DENY`` > ``ASK`` > ``ALLOW``). Consecutive denials trip the
 Loop Breaker, which freezes the session; ``ASK`` is neutral. Each verdict is
 appended to ``audit.jsonl`` as an in-toto Statement holding metadata only,
-including ``duration_ms`` and ``rule_id``. Every non-``ALLOW`` verdict is also
-logged (metadata only) on the ``gate.scheduler`` logger (``SPEC.md`` §9.2).
+including ``duration_ms`` and ``rule_id``; its digests are keyed HMAC-SHA256 and,
+when a signer is configured, each line is a signed DSSE envelope (``SPEC.md`` §19).
+Every non-``ALLOW`` verdict is also logged (metadata only) on the ``gate.scheduler``
+logger (``SPEC.md`` §9.2), and optionally exported as a metadata-only span.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import hashlib
 import json
 import logging
 import shlex
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -27,6 +30,15 @@ from types import MappingProxyType
 from typing import Any, Final, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
+from gate.audit import (
+    DECISION_PREDICATE_TYPE,
+    IN_TOTO_STATEMENT_TYPE,
+    DsseSigner,
+    event_digest,
+    hmac_hex,
+    line_digest,
+    resolve_hmac_key,
+)
 from gate.identity import ADMITTING_TIERS, prompt_digests, tier_rank
 from gate.models import (
     GateEvent,
@@ -41,15 +53,28 @@ from gate.models import (
 from gate.targets import normalize_target, payload_path
 from gate.unit import GateUnit
 
-IN_TOTO_STATEMENT_TYPE: Final = "https://in-toto.io/Statement/v1"
-VERDICT_PREDICATE_TYPE: Final = (
-    "https://github.com/dirk-elsinghorst/gate-daemon/attestation/verdict/v0.1"
-)
 LOOP_BREAKER_GATE: Final = "loop-breaker"
 PROMPT_NODE: Final = 0
 _MAX_SUMMARY: Final = 200
 _MAX_RESOURCE: Final = 1024
 _LOG: Final = logging.getLogger(__name__)
+
+
+class DecisionRecorder(Protocol):
+    """Receives every final decision (e.g. ``gate.telemetry.DecisionTelemetry``)."""
+
+    def record(self, event: GateEvent, verdict: GateVerdict, duration_ms: float) -> None:
+        """Record one decision; implementations must not raise.
+
+        Parameters
+        ----------
+        event : GateEvent
+            Evaluated event.
+        verdict : GateVerdict
+            Final verdict.
+        duration_ms : float
+            Wall time of the evaluation.
+        """
 
 
 @runtime_checkable
@@ -116,10 +141,12 @@ def _identity_context(state: SessionState) -> dict[str, Any]:
         "admitted_identities": frozenset(state.admitted_digests),
         # Read-only live view (no per-event copy); units resolve only the digests they need.
         "identity_nodes": MappingProxyType(state.identity_index),
+        # Snapshot: Wave 1 runs in a worker thread while the loop may record a later ALLOW.
+        "tool_allow_counts": MappingProxyType(dict(state.tool_allow_counts)),
     }
 
 
-def summarize_target(event: GateEvent) -> str:
+def summarize_target(event: GateEvent, *, hmac_key: bytes | None = None) -> str:
     """Build a metadata-only summary of an action's target.
 
     Paths are kept (truncated); URLs lose their query and fragment; shell
@@ -130,6 +157,9 @@ def summarize_target(event: GateEvent) -> str:
     ----------
     event : GateEvent
         Event whose payload is summarized.
+    hmac_key : bytes or None
+        Audit HMAC key; when given, the command digest is keyed
+        (``"cmd hmac-sha256:..."``, ``SPEC.md`` §19.1) instead of a plain SHA-256.
 
     Returns
     -------
@@ -151,26 +181,13 @@ def summarize_target(event: GateEvent) -> str:
             program = shlex.split(command)[0] if command.strip() else ""
         except ValueError:
             program = command.split(maxsplit=1)[0] if command.strip() else ""
+        if hmac_key is not None:
+            keyed = hmac_hex(hmac_key, command.encode())[:12]
+            return f"{Path(program).name[:64]} (cmd hmac-sha256:{keyed})"
         digest = hashlib.sha256(command.encode()).hexdigest()[:12]
         return f"{Path(program).name[:64]} (cmd sha256:{digest})"
     keys = sorted(payload)
     return f"keys: {', '.join(keys)}"[:_MAX_SUMMARY] if keys else "(no target)"
-
-
-def _event_digest(event: GateEvent) -> str:
-    canonical = json.dumps(
-        {
-            "session_id": event.session_id,
-            "hook_stage": event.hook_stage,
-            "actor": event.actor,
-            "action": event.action,
-            "payload": event.payload,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-    )
-    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 class AuditSink:
@@ -180,17 +197,61 @@ class AuditSink:
     ----------
     path : Path
         Location of ``audit.jsonl``; parent directories are created on demand.
+    hmac_key : bytes or None
+        Key of the subject and command digests (``SPEC.md`` §19.1); resolved with
+        ``gate.audit.resolve_hmac_key`` on first use when ``None``.
+    signer : DsseSigner or None
+        When given, every line is a signed DSSE envelope around the statement.
+
+    Notes
+    -----
+    Every predicate carries ``seq`` (1-based line number) and ``prev_digest`` (``None`` on
+    line 1, else ``"sha256:<hex>"`` of the previous line as written), so signatures also cover
+    each line's position (``SPEC.md`` §19.3). A sink opened on an existing file continues its
+    chain.
     """
 
-    def __init__(self, path: Path) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        hmac_key: bytes | None = None,
+        signer: DsseSigner | None = None,
+    ) -> None:
         self.path = path
+        self._hmac_key = hmac_key
+        self._signer = signer
+        self._lock = threading.Lock()
+        self._chain: tuple[int, str | None] | None = None  # (last seq, last line digest)
+
+    def __repr__(self) -> str:
+        """Describe the sink without its key."""
+        return f"AuditSink(path={self.path!r}, signed={self._signer is not None})"
+
+    def _load_chain(self) -> tuple[int, str | None]:
+        """Return the existing file's line count and last-line digest (``(0, None)`` if new)."""
+        count, last = 0, None
+        try:
+            with self.path.open(encoding="utf-8") as handle:
+                for raw in handle:
+                    line = raw.rstrip("\n")
+                    if line:
+                        count, last = count + 1, line
+        except FileNotFoundError:
+            return 0, None
+        return count, None if last is None else line_digest(last)
+
+    def _key(self) -> bytes:
+        if self._hmac_key is None:
+            self._hmac_key = resolve_hmac_key()
+        return self._hmac_key
 
     def record(
         self, event: GateEvent, verdict: GateVerdict, *, duration_ms: float = 0.0
     ) -> dict[str, Any]:
         """Append an attestation for ``verdict`` on ``event``.
 
-        The subject digest binds the statement to the exact action without
+        The keyed subject digest binds the statement to the exact action without
         storing it; ``scoped_context``, ``result``, and raw payload values are
         never written.
 
@@ -206,24 +267,49 @@ class AuditSink:
         Returns
         -------
         dict[str, Any]
-            The statement that was written.
+            The statement that was written (inside a DSSE envelope when signed).
         """
+        key = self._key()
+        with self._lock:
+            if self._chain is None:
+                self._chain = self._load_chain()
+            seq, prev_digest = self._chain[0] + 1, self._chain[1]
+            statement = self._statement(event, verdict, duration_ms, key, seq, prev_digest)
+            line = json.dumps(statement, sort_keys=True, separators=(",", ":"))
+            if self._signer is not None:
+                envelope = self._signer.envelope(line.encode("utf-8"))
+                line = json.dumps(envelope, sort_keys=True, separators=(",", ":"))
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+            self._chain = (seq, line_digest(line))
+        return statement
+
+    @staticmethod
+    def _statement(
+        event: GateEvent,
+        verdict: GateVerdict,
+        duration_ms: float,
+        key: bytes,
+        seq: int,
+        prev_digest: str | None,
+    ) -> dict[str, Any]:
         statement: dict[str, Any] = {
             "_type": IN_TOTO_STATEMENT_TYPE,
             "subject": [
                 {
                     "name": f"{event.session_id}/{event.action}",
-                    "digest": {"sha256": _event_digest(event)},
+                    "digest": {"hmac-sha256": event_digest(event, key)},
                 }
             ],
-            "predicateType": VERDICT_PREDICATE_TYPE,
+            "predicateType": DECISION_PREDICATE_TYPE,
             "predicate": {
                 "timestamp": datetime.now(UTC).isoformat(),
                 "session_id": event.session_id,
                 "hook_stage": event.hook_stage,
                 "actor": event.actor,
                 "action": event.action,
-                "target_summary": summarize_target(event),
+                "target_summary": summarize_target(event, hmac_key=key),
                 "gate": verdict.gate_name,
                 "decision": verdict.decision,
                 "stage": verdict.stage,
@@ -231,11 +317,10 @@ class AuditSink:
                 "rule_id": verdict.rule_id,
                 "policy_version": verdict.policy_version,
                 "duration_ms": float(duration_ms),
+                "seq": seq,
+                "prev_digest": prev_digest,
             },
         }
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(statement, sort_keys=True, separators=(",", ":")) + "\n")
         return statement
 
 
@@ -253,7 +338,13 @@ class Scheduler:
     policy_version : str
         Version stamped on Loop Breaker verdicts.
     audit_path : Path or None
-        ``audit.jsonl`` location; auditing is disabled when ``None``.
+        ``audit.jsonl`` location; auditing is disabled when ``None`` (ignored when
+        ``audit_sink`` is given).
+    audit_sink : AuditSink or None
+        Pre-built sink (keyed and optionally signed, ``SPEC.md`` §19).
+    telemetry : DecisionRecorder or None
+        Receives every final decision (``SPEC.md`` §19.4); its failures never change a
+        verdict.
 
     Raises
     ------
@@ -269,6 +360,8 @@ class Scheduler:
         max_denials: int = 3,
         policy_version: str,
         audit_path: Path | None = None,
+        audit_sink: AuditSink | None = None,
+        telemetry: DecisionRecorder | None = None,
     ) -> None:
         if not units:
             raise ValueError("Scheduler requires at least one GateUnit")
@@ -281,8 +374,16 @@ class Scheduler:
         self._unit_configs = unit_configs
         self._max_denials = max_denials
         self._policy_version = policy_version
-        self._audit = AuditSink(audit_path) if audit_path is not None else None
+        if audit_sink is None and audit_path is not None:
+            audit_sink = AuditSink(audit_path)
+        self._audit = audit_sink
+        self._telemetry = telemetry
         self._sessions: dict[str, SessionState] = {}
+
+    @property
+    def policy_version(self) -> str:
+        """Policy version stamped on scheduler-made verdicts."""
+        return self._policy_version
 
     async def evaluate(self, event: GateEvent) -> GateVerdict:
         """Evaluate a ``pre_action`` event through both waves and the Loop Breaker.
@@ -305,6 +406,9 @@ class Scheduler:
             verdict = self._escalation(state)
         else:
             verdict = self._apply_loop_breaker(state, await self._run_waves(state, event))
+        if verdict.decision == "ALLOW":
+            counts = state.tool_allow_counts
+            counts[event.action] = counts.get(event.action, 0) + 1
         if verdict.decision != "ALLOW":
             _LOG.log(
                 logging.INFO if verdict.decision == "ASK" else logging.WARNING,
@@ -316,9 +420,14 @@ class Scheduler:
                 verdict.rule_id,
                 verdict.reason,
             )
+        duration_ms = (time.perf_counter() - started) * 1000.0
         if self._audit is not None:
-            duration_ms = (time.perf_counter() - started) * 1000.0
             self._audit.record(event, verdict, duration_ms=duration_ms)
+        if self._telemetry is not None:
+            try:
+                self._telemetry.record(event, verdict, duration_ms)
+            except Exception as exc:  # telemetry must never affect a decision
+                _LOG.warning("telemetry: recorder failed (%s)", type(exc).__name__)
         return verdict
 
     def session_state(self, session_id: str) -> SessionState | None:

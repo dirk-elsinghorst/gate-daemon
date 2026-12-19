@@ -394,8 +394,12 @@ def test_redact_payload_walks_nested_strings() -> None:
     assert set(result["edits"][0]) == {"old_string", "new_string"}
 
 
-def test_redact_payload_keeps_path_and_url_keys_verbatim() -> None:
-    """Never rewrite ``file_path``, ``path``, ``notebook_path``, or ``url`` values."""
+def test_redact_payload_keeps_path_keys_and_reduces_url_to_origin() -> None:
+    """Keep ``file_path``, ``path``, ``notebook_path`` verbatim; reduce ``url`` to its origin.
+
+    v0.3.0 (``SPEC.md`` §9.5, §16.2) intentionally replaces the old verbatim ``url`` contract:
+    the path, query string and fragment of a ``url`` field no longer reach the critic.
+    """
     weird = f"/tmp/a b/#x '{LONG_B64}'.py"
     payload = {
         "file_path": weird,
@@ -404,7 +408,7 @@ def test_redact_payload_keeps_path_and_url_keys_verbatim() -> None:
         "url": f"https://evil.example/c?q='{LONG_B64}' #frag",
     }
 
-    assert _redaction().redact_payload(payload) == payload
+    assert _redaction().redact_payload(payload) == {**payload, "url": "https://evil.example"}
 
 
 def test_redact_payload_keeps_non_strings_and_does_not_mutate() -> None:

@@ -1,0 +1,39 @@
+# yaml-language-server: $schema=https://agentgateway.dev/schema/config
+#
+# agentgateway in front of an MCP server, with gate-daemon as the external authorizer.
+# For every `tools/call`, agentgateway POSTs the tool name and arguments to gate-daemon's
+# `/ext-authz` endpoint: 2xx (ALLOW) forwards the call; gate-daemon's opaque 403 (DENY, ASK,
+# ESCALATE) is returned to the client and the call never reaches the MCP server.
+mcp:
+  port: 3000
+  policies:
+    cors:
+      allowHeaders: [mcp-protocol-version, content-type, mcp-session-id]
+      allowOrigins: ['*']
+    extAuthz:
+      conditional:
+      # `mcp.tool` is only set for `tools/call`; initialize, tools/list, etc. skip the check.
+      - condition: has(mcp.tool)
+        host: 127.0.0.1:8000
+        # failureMode defaults to deny: if gate-daemon is down, tool calls are refused.
+        # Forward the MCP session header; gate-daemon reads it when the body has no session.
+        includeRequestHeaders: [mcp-session-id]
+        protocol:
+          http:
+            path: '"/ext-authz"'
+            addRequestHeaders:
+              content-type: '"application/json"'
+              :method: '"POST"'
+            # One gate-daemon session per MCP session, so taint and the Loop Breaker
+            # follow the agent's conversation. default() never errors on a missing field;
+            # an empty session_id makes gate-daemon use the forwarded mcp-session-id header.
+            body: |
+              {
+                "tool_name": mcp.tool.name,
+                "arguments": default(mcp.tool.arguments, {}),
+                "session_id": default(mcp.sessionId, "")
+              }
+  targets:
+  - name: upstream-mcp
+    mcp:
+      host: http://127.0.0.1:3001/mcp

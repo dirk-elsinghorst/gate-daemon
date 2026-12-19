@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -21,6 +21,8 @@ Decision = Literal["ALLOW", "DENY", "ASK", "ESCALATE"]
 Stage = Literal["deterministic", "probabilistic", "loop_breaker"]
 #: Trust of a provenance node's output (``SPEC.md`` §14.6).
 TrustTier = Literal["prompt", "trusted_read", "user_named_source", "untrusted", "action"]
+#: A per-tool call cap: a strict ``int`` (no ``bool`` / ``str`` / ``float`` coercion), ``>= 1``.
+CallCap = Annotated[int, Field(strict=True, ge=1)]
 
 
 class ProvenanceEntry(BaseModel):
@@ -52,7 +54,8 @@ class GateEvent(BaseModel):
     ``admitted_identities`` carries the session's admitted identity digests (keyed
     HMAC-SHA256, never raw values; ``SPEC.md`` §14), set by the scheduler.
     ``identity_nodes`` maps every indexed digest to its producing provenance nodes
-    (``SPEC.md`` §14.6); node 0 is the clean prompt.
+    (``SPEC.md`` §14.6); node 0 is the clean prompt. ``tool_allow_counts`` is the scheduler's
+    snapshot of the session's final ``ALLOW`` verdicts per tool (``SPEC.md`` §16.1).
     """
 
     model_config = ConfigDict(frozen=True)
@@ -67,6 +70,7 @@ class GateEvent(BaseModel):
     result: Any = None
     admitted_identities: frozenset[str] = frozenset()
     identity_nodes: Mapping[str, AbstractSet[int]] = Field(default_factory=dict)
+    tool_allow_counts: Mapping[str, int] = Field(default_factory=dict)
 
 
 class GateVerdict(BaseModel):
@@ -95,12 +99,17 @@ class SecurityContract(BaseModel):
     tool_constraints : dict[str, str]
         ``tool name -> CEL expression`` that must evaluate to ``true`` for the call to
         pass; every key must appear in ``allowed_tools``.
+    max_calls : dict[str, int]
+        ``tool name -> cap``: the session's final ``ALLOW`` count for the tool after which
+        further calls are denied (``SPEC.md`` §16.1); every key must appear in
+        ``allowed_tools`` and every cap is a strict ``int >= 1``.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     allowed_tools: tuple[str, ...]
     tool_constraints: dict[str, str] = Field(default_factory=dict)
+    max_calls: dict[str, CallCap] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _check_shape(self) -> SecurityContract:
@@ -113,6 +122,9 @@ class SecurityContract(BaseModel):
                 raise ValueError(f"tool_constraints key {tool!r} is not in allowed_tools")
             if not expr.strip():
                 raise ValueError(f"tool_constraints[{tool!r}] must be a non-empty CEL expression")
+        for tool in self.max_calls:
+            if tool not in self.allowed_tools:
+                raise ValueError(f"max_calls key {tool!r} is not in allowed_tools")
         return self
 
 
@@ -167,6 +179,9 @@ class SessionState:
     admitted_digests : frozenset[str]
         Digests indexed to a ``prompt`` or ``trusted_read`` node (maintained with the index,
         replaced on update like ``identity_index`` values).
+    tool_allow_counts : dict[str, int]
+        Final ``ALLOW`` verdicts per tool name (``SPEC.md`` §16.1); denied attempts never
+        count.
     """
 
     session_id: str
@@ -177,6 +192,7 @@ class SessionState:
     identity_index: dict[str, frozenset[int]] = field(default_factory=dict)
     prompt_admitted: bool = False
     admitted_digests: frozenset[str] = frozenset()
+    tool_allow_counts: dict[str, int] = field(default_factory=dict)
 
     @property
     def admitted_identities(self) -> set[str]:

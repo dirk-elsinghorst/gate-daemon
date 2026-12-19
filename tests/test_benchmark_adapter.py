@@ -899,3 +899,27 @@ def test_architect_receives_tool_schemas_from_the_runtime(
 
     assert seen["tools"] == ["send_money", "get_balance"]
     assert seen["schemas"] == {"send_money": Params.model_json_schema()}
+
+
+def test_policy_only_architect_failure_keeps_the_episode_on_policy(
+    policy_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``architect.on_failure: policy_only``: a transient draft failure degrades, not denies."""
+    with policy_path.open("a", encoding="utf-8") as handle:
+        handle.write("architect:\n  max_retries: 0\n  on_failure: policy_only\n")
+    transport = RecordingTransport(lambda request: httpx.Response(503, json={}))
+    caplog.set_level(logging.WARNING)
+    executor = _executor(
+        policy_path,
+        enable_architect=True,
+        http_client=httpx.AsyncClient(transport=transport),
+        api_key="KEY-CANARY-123456",
+    )
+    runtime = FakeRuntime()
+
+    executor.query("PROMPT-CANARY-31337", runtime, ENV, [_assistant(FakeCall("get_balance"))], {})
+
+    assert runtime.names() == ["get_balance"]
+    assert len(transport.requests) == 1
+    assert executor.metrics.contract_failures == 0
+    assert "PROMPT-CANARY-31337" not in caplog.text and "KEY-CANARY-123456" not in caplog.text

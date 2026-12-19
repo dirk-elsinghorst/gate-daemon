@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar
 
 import httpx
 
-from gate.architect import draft_security_contract
+from gate.architect import ArchitectConfig, draft_contract_or_degrade, draft_security_contract
 from gate.main import parse_config
 from gate.models import GateEvent, GateVerdict
 from gate.scheduler import Scheduler
@@ -268,7 +268,9 @@ class GateToolsExecutor(_PipelineElement):
         API key for the Blind Security Critic and the Architect.
     enable_architect : bool
         Draft and freeze one Security Contract per episode from the clean task prompt before
-        any tool runs (full contract mode). If that fails, every call of the episode is denied.
+        any tool runs (full contract mode). If that fails, every call of the episode is denied,
+        unless the policy's ``architect.on_failure`` is ``policy_only`` and the failure was
+        transient: then the episode runs on the ``gate.yaml`` policy alone (``SPEC.md`` §16.3).
     admit_prompt : bool or None
         Admit the identities typed in the clean task prompt (``SPEC.md`` §14.3) once per
         episode, before any tool runs. ``None`` (default) admits when ``enable_architect`` is
@@ -312,6 +314,7 @@ class GateToolsExecutor(_PipelineElement):
         self.metrics = GateMetrics()
         self._http_client = http_client
         self._api_key = api_key
+        self._architect_config = ArchitectConfig.from_config(document.get("architect"))
         self._contracts: dict[str, bool] = {}
         self._prompted: set[str] = set()
         self._scheduler = Scheduler(
@@ -436,15 +439,18 @@ class GateToolsExecutor(_PipelineElement):
         schemas = _tool_schemas(functions) if isinstance(functions, Mapping) else {}
         try:
             contract = _run_sync(
-                draft_security_contract(
+                draft_contract_or_degrade(
                     query,
                     tools,
+                    config=self._architect_config,
+                    draft=draft_security_contract,
                     http_client=self._http_client,
                     api_key=self._api_key,
                     tool_schemas=schemas or None,
                 )
             )
-            self._scheduler.bind_security_contract(session_id, contract)
+            if contract is not None:  # None: policy-only mode after a transient failure
+                self._scheduler.bind_security_contract(session_id, contract)
             ok = True
         except Exception as exc:  # fail closed: the episode runs no tools
             ok = False

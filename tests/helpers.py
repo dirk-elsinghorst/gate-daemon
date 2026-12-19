@@ -245,7 +245,7 @@ def assert_in_toto_statement(statement: dict[str, Any]) -> None:
     assert isinstance(subjects, list) and subjects
     for subject in subjects:
         assert isinstance(subject["name"], str) and subject["name"]
-        assert _SHA256_RE.match(subject["digest"]["sha256"])
+        assert _SHA256_RE.match(subject["digest"]["hmac-sha256"])  # v0.3.0 §19.1: keyed
     predicate_type = statement["predicateType"]
     assert isinstance(predicate_type, str) and predicate_type.startswith("https://")
     predicate = statement["predicate"]

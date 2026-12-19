@@ -1,6 +1,6 @@
 [project]
 name = "gate-daemon"
-version = "0.2.3"
+version = "0.3.0"
 description = "Transport-agnostic runtime governance daemon for autonomous AI agents (GATE v2.0)"
 requires-python = ">=3.11"
 license = "Apache-2.0"
@@ -19,12 +19,19 @@ dependencies = [
 gate = "gate.cli:main"
 
 [project.optional-dependencies]
+# Signed audit logs: DSSE envelopes with Ed25519 (SPEC.md §19.3).
+audit-sign = ["cryptography>=42"]
+# Metadata-only decision spans (SPEC.md §19.4).
+otel = ["opentelemetry-api>=1.27", "opentelemetry-sdk>=1.27"]
 dev = [
     "mypy>=1.13.0",
     "ruff>=0.7.0",
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
     "types-PyYAML>=6.0.12",
+    "cryptography>=42",
+    "opentelemetry-api>=1.27",
+    "opentelemetry-sdk>=1.27",
 ]
 
 [build-system]

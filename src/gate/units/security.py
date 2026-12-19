@@ -36,6 +36,7 @@ import os
 import re
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import Any, Final, Literal
 
 import httpx
@@ -88,7 +89,7 @@ from gate.units.policy import (
     SecurityPolicy,
     any_matches,
 )
-from gate.units.probes import ProbeRunner
+from gate.units.probes import ProbePlugin, ProbeRunner
 
 __all__ = [
     "CRITIC_SYSTEM_PROMPT",
@@ -103,6 +104,7 @@ __all__ = [
 
 CONTRACT_TOOL_RULE: Final = "contract:tool-not-allowed"
 CONTRACT_EXPR_RULE: Final = "contract:expr-denied"
+CONTRACT_MAX_CALLS_RULE: Final = "contract:max-calls"
 HIGH_RISK_TOOLS: Final = frozenset({"Bash", "Write", "Edit"})
 HIGH_RISK_PREFIX: Final = "mcp__"
 READ_ONLY_TOOLS: Final = DEFAULT_READ_ONLY_TOOLS
@@ -349,6 +351,10 @@ class SecurityGateUnit(GateUnit):
         Backoff before each retry of a transient ``429`` / ``503`` critic reply.
     retry_sleep : providers.Sleep or None
         Awaitable sleep used for that backoff (injectable for tests).
+    probe_plugins : Mapping[str, ProbePlugin] or None
+        ``plugin`` probes consulted before the ``gate.probes`` entry points (``SPEC.md`` §17.1).
+    probe_http_client : httpx.Client or None
+        Client for ``http`` probes; a short-lived one is created per call when ``None``.
     """
 
     def __init__(
@@ -361,6 +367,8 @@ class SecurityGateUnit(GateUnit):
         keystore: KeyStore | None = None,
         retry_delays: Sequence[float] = providers.DEFAULT_RETRY_DELAYS,
         retry_sleep: providers.Sleep | None = None,
+        probe_plugins: Mapping[str, ProbePlugin] | None = None,
+        probe_http_client: httpx.Client | None = None,
     ) -> None:
         self.name = "security-gate"
         self.context_mode = "BLIND"
@@ -372,7 +380,7 @@ class SecurityGateUnit(GateUnit):
         self._retry_delays = tuple(retry_delays)
         self._retry_sleep = retry_sleep
         self._policies: dict[str, SecurityPolicy] = {}
-        self._probes = ProbeRunner()
+        self._probes = ProbeRunner(plugins=probe_plugins, http_client=probe_http_client)
         self._contracts: dict[str, _FrozenContract] = {}
 
     def bind(self, session_id: str, config: Mapping[str, Any]) -> None:
@@ -451,7 +459,18 @@ class SecurityGateUnit(GateUnit):
                 probe.matchers, event, path, targets
             ):
                 continue
-            exit_code = self._probes.run(event.session_id, probe, event.payload)
+            gate = _probe_gate(probe, inputs, carried)
+            if gate == "skip":
+                continue
+            if gate == "failed":
+                verdict = self._probe_verdict(probe, probe.on_timeout, None, gate_failed=True)
+                if probe.on_timeout == "DENY":
+                    return verdict
+                ask = ask or verdict
+                continue
+            exit_code = self._probes.run(
+                event.session_id, probe, event.payload, action=event.action
+            )
             if exit_code == 0:
                 continue
             outcome = probe.on_exit_nonzero if exit_code is not None else probe.on_timeout
@@ -491,7 +510,9 @@ class SecurityGateUnit(GateUnit):
             for tool, expr in contract.tool_constraints.items()
         }
         self._contracts[session_id] = _FrozenContract(
-            allowed_tools=frozenset(contract.allowed_tools), constraints=constraints
+            allowed_tools=frozenset(contract.allowed_tools),
+            constraints=constraints,
+            max_calls=MappingProxyType(dict(contract.max_calls)),
         )
 
     def _contract_verdict(
@@ -508,6 +529,14 @@ class SecurityGateUnit(GateUnit):
                 "deterministic",
                 f"GATE security contract: tool '{action}' is not allowed for this session.",
                 CONTRACT_TOOL_RULE,
+            )
+        cap = contract.max_calls.get(action)
+        if cap is not None and event.tool_allow_counts.get(action, 0) >= cap:
+            return self._verdict(
+                "DENY",
+                "deterministic",
+                f"GATE security contract: tool '{action}' reached its call limit for this session.",
+                CONTRACT_MAX_CALLS_RULE,
             )
         expr = contract.constraints.get(action)
         if expr is None:
@@ -662,7 +691,12 @@ class SecurityGateUnit(GateUnit):
                 probe.matchers, event, path, targets
             ):
                 continue
-            if self._probes.run(event.session_id, probe, event.result) != 0:
+            gate = _probe_gate(probe, inputs, target_labels(policy, event, targets))
+            if gate == "skip":
+                continue
+            if gate == "failed" or (
+                self._probes.run(event.session_id, probe, event.result, action=event.action) != 0
+            ):
                 stamp(probe.labels, probe.scopes)
         if not policy.admission.enabled:
             return PostActionLabels(session=frozenset(session), resource=frozenset(resource))
@@ -767,10 +801,19 @@ class SecurityGateUnit(GateUnit):
         return self._verdict(rule.decision, "deterministic", "; ".join(parts) + ".", rule.id)
 
     def _probe_verdict(
-        self, probe: Probe, outcome: Literal["ASK", "DENY", "TAG"], exit_code: int | None
+        self,
+        probe: Probe,
+        outcome: Literal["ASK", "DENY", "TAG"],
+        exit_code: int | None,
+        *,
+        gate_failed: bool = False,
     ) -> GateVerdict:
         decision: Decision = "ASK" if outcome == "ASK" else "DENY"
-        if exit_code is None:
+        if gate_failed:
+            reason = (
+                f"GATE probe '{probe.id}': its expr gate could not be evaluated; failing closed."
+            )
+        elif exit_code is None:
             reason = f"GATE probe '{probe.id}' timed out or failed to run; failing closed."
         else:
             reason = f"GATE probe '{probe.id}' flagged the payload (exit code {exit_code})."
@@ -841,6 +884,26 @@ class _FrozenContract:
 
     allowed_tools: frozenset[str]
     constraints: Mapping[str, CompiledExpr]
+    max_calls: Mapping[str, int]
+
+
+def _probe_gate(
+    probe: Probe, inputs: ExprInputs, carried: frozenset[str]
+) -> Literal["run", "skip", "failed"]:
+    """Evaluate a probe's optional ``expr`` gate after its matchers (``SPEC.md`` §17.3).
+
+    A runtime error or non-``bool`` result is ``"failed"`` (the caller fails closed) and is
+    logged with the probe id and error type only.
+    """
+    if probe.expr is None:
+        return "run"
+    result = probe.expr.evaluate(inputs, carried)
+    if result.error is not None:
+        _LOG.warning(
+            "CEL expr evaluation failed: probe %s (%s); failing closed.", probe.id, result.error
+        )
+        return "failed"
+    return "run" if result.matched else "skip"
 
 
 def _evaluate_expr(
