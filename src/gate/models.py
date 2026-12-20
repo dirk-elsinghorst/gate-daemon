@@ -84,6 +84,8 @@ class GateVerdict(BaseModel):
     reason: str
     policy_version: str
     rule_id: str | None = None
+    #: ``True`` iff this non-``ALLOW`` verdict was not enforced because of shadow mode (§21.1).
+    shadow: bool = False
 
 
 class SecurityContract(BaseModel):

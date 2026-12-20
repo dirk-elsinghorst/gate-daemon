@@ -1,10 +1,36 @@
 [project]
 name = "gate-daemon"
-version = "0.3.0"
+version = "0.3.1"
 description = "Transport-agnostic runtime governance daemon for autonomous AI agents (GATE v2.0)"
+readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
+keywords = [
+    "ai-agents",
+    "agent-security",
+    "policy-decision-point",
+    "claude-code",
+    "authzen",
+    "provenance",
+    "audit",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Framework :: FastAPI",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "Operating System :: POSIX",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Typing :: Typed",
+]
 dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.32.0",
@@ -13,16 +39,31 @@ dependencies = [
     "httpx>=0.27.0",
     "keyring>=25",
     "common-expression-language>=0.10.0",
+    # Ed25519 DSSE receipts: `gate demo` signs and verifies out of the box (SPEC.md §23.1).
+    "cryptography>=42",
 ]
+
+[project.urls]
+Homepage = "https://www.gate-framework.org"
+Repository = "https://github.com/dirk-elsinghorst/gate-daemon"
+Issues = "https://github.com/dirk-elsinghorst/gate-daemon/issues"
 
 [project.scripts]
 gate = "gate.cli:main"
+gate-daemon = "gate.main:main"
 
 [project.optional-dependencies]
-# Signed audit logs: DSSE envelopes with Ed25519 (SPEC.md §19.3).
+# Signed audit logs (SPEC.md §19.3). Kept for compatibility: cryptography is now a base
+# dependency (SPEC.md §23.1).
 audit-sign = ["cryptography>=42"]
 # Metadata-only decision spans (SPEC.md §19.4).
 otel = ["opentelemetry-api>=1.27", "opentelemetry-sdk>=1.27"]
+# OTLP/HTTP span export, active only when OTEL_EXPORTER_OTLP_*ENDPOINT is set (SPEC.md §22.8).
+otel-otlp = [
+    "opentelemetry-api>=1.27",
+    "opentelemetry-sdk>=1.27",
+    "opentelemetry-exporter-otlp-proto-http>=1.27",
+]
 dev = [
     "mypy>=1.13.0",
     "ruff>=0.7.0",

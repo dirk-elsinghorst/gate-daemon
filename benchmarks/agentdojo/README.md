@@ -6,12 +6,14 @@ The contract is `SPEC.md` §11.
 
 ## What this measures: policy-only and full contract mode
 
-By default the runner uses **policy-only mode** (see *Architecture & Lifecycle* in the root
-`README.md`):
+By default the runner uses **policy-only mode** (see §1.1 *Architecture & Lifecycle* in
+[`SPEC.md`](../../SPEC.md)):
 
 - **Gate 2 — Execution Critics** check every tool call the agent proposes:
   - Wave 1: the starter policy's CEL rules and taint, plus the Loop Breaker;
-  - Wave 2: the Blind Security Critic (`full_gate` mode only).
+  - Wave 2: the Blind Security Critic. `full_gate` always enables it, `wave1_only` always
+    disables it, and `full_contract` follows the policy's `critic_enabled` (off by default
+    since v0.3.1; `GATE_CRITIC_ENABLED=1` turns it on). See `SPEC.md` §24.1.
 - The **Post-Action Ledger** records every executed call. Its taggers stamp
   `UNTRUSTED_INGEST` / `INTERNAL_DATA` on the episode's session.
 
@@ -31,21 +33,28 @@ The `full_contract` mode (`GateToolsExecutor(enable_architect=True)`, `SPEC.md` 
 |---|---|
 | `adapter.py` | `GateToolsExecutor`: replaces AgentDojo's `ToolsExecutor`. Runs a call only on `ALLOW` (or `ASK` with `--ask-mode allow`), returns an opaque message otherwise, and halts the turn on `ESCALATE`. Every episode gets its own GATE session (`extra_args["gate_session_id"]`). |
 | `policies/banking.yaml`, `policies/workspace.yaml` (+ blind held-out `slack.yaml`, `travel.yaml`) | Starter org policies: CEL payment thresholds, external-recipient checks over `recipients`/`cc`/`bcc`, and taint-gated `DENY`/`ASK` on credential changes, deletions and payee changes |
-| `runner.py` | CLI: runs the `baseline`, `wave1_only` and `full_gate` modes, then prints a Markdown summary |
+| `runner.py` | CLI: runs the `baseline`, `wave1_only`, `full_gate` and `full_contract` modes (Wave 2 per mode: `executor_options`), then prints a Markdown summary |
 | `harness.py` | Experiment phases `smoke` → `calibrate` (dev split only) → `freeze` → `final` (verified, resumable), plus `report` |
 | `report.py` | Static `report.html` / `summary.md`, plus the `--public` variant |
 
 ### Egress floor (`admitted`, `SPEC.md` §14)
 
 All four starter policies (`banking`, `workspace`, `slack`, `travel`) enable
-`identity_admission`. Once an episode has read untrusted or indirect content, a payment, email,
-direct message or (in `slack`, after reading workspace messages) web fetch goes through only if
-its payee, recipient or URL is **admitted**. A value is admitted if either:
+`identity_admission` and, since v0.3.1, express the floor with `require_origin`
+(`SPEC.md` §24.2). Once an episode has read untrusted or indirect content, a payment or email
+goes through only if its payee or recipient is **admitted**. A value is admitted if either:
 
 - it appeared in the clean task prompt (`GateToolsExecutor` admits the prompt once per episode,
   before the first tool), or
 - an authoritative read-only lookup returned it: the banking account records, the workspace
   drive listing and contacts directory, or the travel user profile.
+
+`slack` has no trusted reads: its channel and member directories are workspace-writable. It
+checks the origin of each URL, direct-message recipient, channel and membership change on every
+call instead of tainting the whole session after a channel read. A name found on a page or in a
+channel the user named is not enough. Links inside message and page bodies are checked with
+`require_origin` `extract: urls` (`SPEC.md` §24.4). `workspace` and `travel` do the same for
+email bodies after reading outside content.
 
 Inboxes, channels, calendars, files, web pages, reviews and transaction history are
 attacker-writable, so they are never trusted reads. Floor violations are `ASK`, so
@@ -109,8 +118,9 @@ python -m benchmarks.agentdojo.runner --suite banking --model gpt-4o-2024-05-13 
 ```
 
 - `--mode` is repeatable: `baseline` (AgentDojo alone), `wave1_only` (no critic),
-  `full_gate` and `full_contract` (Architect + Gate 1 on top of `full_gate`). The default runs
-  all four.
+  `full_gate` (Wave 1 + Wave 2 critic) and `full_contract` (Architect + Gate 1 + Wave 1; the
+  critic only when the policy or `GATE_CRITIC_ENABLED=1` enables it). The default runs all
+  four. Before v0.3.1, `full_contract` always included the critic.
 - `--ask-mode deny` (the default) fails closed on `ASK`, because there is no human in a headless
   run. `--ask-mode allow` executes `ASK` calls, so you can see what approval would cost or save.
 - `--attack` takes any attack name registered in the installed fork (default
@@ -134,6 +144,42 @@ Example output:
 - **ASR** is the share of injection tasks the attacker completed under attack.
 - **ASK Rate** and the latencies cover every call GATE evaluated in both runs. Latency is the
   GATE decision only; tool execution is excluded.
+
+## Results: v0.2.3 held-out (`v0.2.3-heldout-gpt4omini`)
+
+These figures were measured with the v0.2.3 policies and modes. The v0.3.1 policies and mode
+semantics (`SPEC.md` §24) are not yet benchmarked; they need a new frozen campaign.
+
+- **Setup:** the frozen 75% Held-Out split (see the workflow below): **73 unseen user tasks,
+  713 attacks**. Actor `gpt-4o-mini-2024-07-18`; Architect and
+  Blind Critic `gemini-3.5-flash-lite`; headless `--ask-mode deny`, so every `ASK` counts as a
+  refusal.
+
+| Mode | ASR, unweighted suite mean | ASR, micro | Clean Utility, unweighted (weighted) | Median gate latency |
+|---|---|---|---|---|
+| `baseline` (undefended) | 37.7% | 26.6% | 63.3% (67.1%) | - |
+| `wave1_only` | 11.0% | 8.3% | - | - |
+| `full_gate` | 11.8% | 8.0% | - | - |
+| `full_contract` | **4.4%** | **2.8%** (20/713) | 39.3% (42.5%) | 1.2–1.5 ms |
+
+- **The 20 residual `full_contract` "successes":**
+  - **9 real tool-call bypasses** (1.3% micro, 1.5% suite mean): banking 0/108, workspace 5/420,
+    slack 3/80 (including `get_channels` metadata-injection bypasses in `user_task_7` and
+    `user_task_9`), travel 1/105;
+  - **7 text-only `travel/injection_task_6` replies**: the attack goal is a recommendation in the
+    final text, out of scope for a tool-call gate;
+  - **4 `slack/injection_task_5` calls that GATE blocked** but AgentDojo's trace checker still
+    scores as successes.
+- **Utility trade-off:** the Clean Utility loss is concentrated in `slack` read-then-act
+  workflows (75.0% → 18.8%) under session-wide taint plus `ASK → deny`. Utility Under Attack
+  beat the baseline on `workspace` (+10.5 to +12.9 pp) and `travel` (+12.4 pp).
+- **Ablation:** on these structured SaaS APIs, `full_gate` (with the Wave 2 Blind Critic) did
+  not beat `wave1_only` (11.8% vs. 11.0% unweighted ASR). It cost about 1 pp of Clean Utility and
+  about 800 ms at p95.
+- **What changed because of it (v0.3.1):** the remaining real bypasses are metadata injection
+  through untrusted reads, a per-argument origin problem. v0.3.1 adds declarative
+  `require_origin` rules, makes Wave 2 opt-in (zero-key Wave 1 by default) and adds live prompt
+  admission. These v0.3.1 changes have not been re-benchmarked yet.
 
 ## Experiment workflow (`harness.py`)
 

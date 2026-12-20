@@ -1,0 +1,54 @@
+{
+  "name": "gate-daemon",
+  "version": "0.3.1",
+  "description": "GATE runtime governance for Claude Code: fail-closed tool hooks and a fail-open prompt hook routed to a local gate-daemon (run `gate up`).",
+  "license": "Apache-2.0",
+  "keywords": [
+    "security",
+    "governance",
+    "policy",
+    "provenance",
+    "audit",
+    "hooks"
+  ],
+  "homepage": "https://www.gate-framework.org",
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "http",
+            "url": "http://127.0.0.1:8000/hook/claude/user-prompt",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "http",
+            "url": "http://127.0.0.1:8000/hook/claude/pre-tool",
+            "timeout": 10,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "http",
+            "url": "http://127.0.0.1:8000/hook/claude/post-tool",
+            "timeout": 10,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ]
+  }
+}

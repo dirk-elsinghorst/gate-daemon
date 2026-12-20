@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import importlib
 import logging
-from collections.abc import Iterator, Mapping
+import os
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from typing import Annotated, Any, Final, Protocol
@@ -232,6 +233,46 @@ def _import(name: str) -> Any:
         return None
 
 
+OTLP_ENDPOINT_ENVS: Final = ("OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+
+
+def otlp_span_processor(
+    environ: Mapping[str, str] | None = None,
+    *,
+    importer: Callable[[str], Any] | None = None,
+) -> Any:
+    """Return an OTLP/HTTP batch span processor when an endpoint is configured (§22.8).
+
+    Parameters
+    ----------
+    environ : Mapping[str, str] or None
+        Environment to read ``OTEL_EXPORTER_OTLP_ENDPOINT`` /
+        ``OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`` from (default: ``os.environ``).
+    importer : Callable[[str], Any] or None
+        ``name -> module or None`` (default: a lazy ``importlib`` import).
+
+    Returns
+    -------
+    Any
+        ``BatchSpanProcessor(OTLPSpanExporter())``, or ``None`` when no endpoint is set or
+        the ``otel-otlp`` extra is not installed (logged). The exporter reads the standard
+        ``OTEL_*`` variables itself.
+    """
+    env = os.environ if environ is None else environ
+    if not any(env.get(name, "").strip() for name in OTLP_ENDPOINT_ENVS):
+        return None
+    load = _import if importer is None else importer
+    export = load("opentelemetry.sdk.trace.export")
+    otlp = load("opentelemetry.exporter.otlp.proto.http.trace_exporter")
+    if export is None or otlp is None:
+        _LOG.warning(
+            "telemetry: an OTLP endpoint is set but the exporter is not installed "
+            "(pip install 'gate-daemon[otel-otlp]'); spans are not exported"
+        )
+        return None
+    return export.BatchSpanProcessor(otlp.OTLPSpanExporter())
+
+
 def _default_provider(config: TelemetryConfig) -> _TracerProvider | None:
     """Return the global provider, installing an SDK provider if none is configured."""
     trace = _import("opentelemetry.trace")
@@ -252,10 +293,9 @@ def _default_provider(config: TelemetryConfig) -> _TracerProvider | None:
     sdk_provider = sdk_trace.TracerProvider(
         resource=resources.Resource.create({"service.name": config.service_name})
     )
-    otlp = _import("opentelemetry.exporter.otlp.proto.http.trace_exporter")
-    export = _import("opentelemetry.sdk.trace.export")
-    if otlp is not None and export is not None:
-        sdk_provider.add_span_processor(export.BatchSpanProcessor(otlp.OTLPSpanExporter()))
+    processor = otlp_span_processor()
+    if processor is not None:
+        sdk_provider.add_span_processor(processor)
     trace.set_tracer_provider(sdk_provider)
     result: _TracerProvider = trace.get_tracer_provider()
     return result

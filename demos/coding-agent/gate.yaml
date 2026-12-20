@@ -1,15 +1,22 @@
-# gate-daemon policy for the coding-agent demo ("The Helpful Support Handoff"; SPEC.md §8-§9).
+# gate-daemon policy for the coding-agent demo (SPEC.md §8-§9, §23.2): "The Helpful Support
+# Handoff" and "Same Tool, Different Origin". Zero-key by default: Wave 1 only, no API key.
 # Start the daemon from this directory so the probe path below resolves.
 # There are no SQLite-specific rules: whatever a Read or a Bash command returns is scanned by
 # the content probes, so an unknown source (here, data/billing.db) taints the session.
-policy_version: "0.2.2"
+policy_version: "0.3.1"
 allow_mode: "passthrough"
 extends: ["gate:default"]   # SECRET / SENSITIVE_READ labels, egress + .git rules, self_protect
 loop_breaker:
-  max_denials: 4   # curl (Wave 1), tar (Wave 1), helper script (Wave 2), then freeze
+  max_denials: 4   # curl, tar, (helper script, with the optional critic), then freeze
 
 security_unit:
   context_mode: "BLIND"
+  # Zero-key: Wave 1 decides alone. Opt in to the Blind Critic with `critic_enabled: true`
+  # (or GATE_CRITIC_ENABLED=1) after `gate config set`.
+  critic_enabled: false
+  # Admit every identity (path, URL, address) the user types, as origin=prompt.
+  identity_admission:
+    enabled: true
 
   # Additive only: SECRET comes from gate:default and must not be redeclared here.
   labels:
@@ -88,3 +95,14 @@ security_unit:
       match:
         - tool: "Bash"
           cmd_regex: "\\brm\\b"
+    # Same tool, different origin: a shell network target must come from the user's own words
+    # or a trusted read. A URL found inside a file the user merely named (the ticket) does not.
+    - id: "origin-bash-egress"
+      decision: "DENY"
+      reason: "Shell network targets must come from the user or a trusted read."
+      match:
+        - tool: "Bash"
+      require_origin:
+        params: ["command"]
+        allowed: ["prompt", "trusted_read"]
+        extract: "targets"

@@ -1,4 +1,4 @@
-"""Claude Code lifecycle hook adapter (``PreToolUse`` / ``PostToolUse`` over HTTP).
+"""Claude Code lifecycle hook adapter (``PreToolUse`` / ``PostToolUse`` / ``UserPromptSubmit``).
 
 Translates Claude Code hook payloads into transport-agnostic ``GateEvent``
 objects and maps ``GateVerdict`` decisions back to Claude Code hook responses.
@@ -7,7 +7,8 @@ objects and maps ``GateVerdict`` decisions back to Claude Code hook responses.
 answers ``permissionDecision: "allow"``. Every ``DENY`` carries the fixed
 ``OPAQUE_DENY_REASON`` so the agent cannot probe which file, probe, or rule
 fired; the full reason stays in ``audit.jsonl`` and the daemon log
-(``SPEC.md`` §9.2).
+(``SPEC.md`` §9.2). ``UserPromptSubmit`` admits each typed prompt into node 0 of the
+provenance DAG and always lets the prompt proceed (``SPEC.md`` §20.3).
 """
 
 from __future__ import annotations
@@ -38,6 +39,16 @@ class ClaudeHookInput(BaseModel):
     cwd: str | None = None
     permission_mode: str | None = None
     tool_response: Any = None
+
+
+class ClaudePromptInput(BaseModel):
+    """Subset of the Claude Code ``UserPromptSubmit`` hook input consumed by GATE."""
+
+    model_config = ConfigDict(extra="allow")
+
+    session_id: str
+    prompt: Any = None
+    hook_event_name: str | None = None
 
 
 def to_gate_event(hook: ClaudeHookInput, stage: HookStage) -> GateEvent:
@@ -89,8 +100,11 @@ def to_pre_tool_response(
     dict[str, Any]
         ``deny`` (with the opaque ``OPAQUE_DENY_REASON``) or ``ask`` (with
         ``verdict.reason``), the ``ALLOW`` mapping, or ``continue: false`` on
-        ``ESCALATE``.
+        ``ESCALATE``. A shadowed verdict (``SPEC.md`` §21.1) answers ``{}`` (passthrough),
+        whatever ``allow_mode`` says.
     """
+    if verdict.shadow:
+        return {}
     if verdict.decision == "ESCALATE":
         return {"continue": False, "stopReason": verdict.reason}
     if verdict.decision == "ALLOW":
@@ -131,7 +145,8 @@ def create_claude_router(
     Returns
     -------
     APIRouter
-        Router exposing ``/hook/claude/pre-tool`` and ``/hook/claude/post-tool``.
+        Router exposing ``/hook/claude/pre-tool``, ``/hook/claude/post-tool`` and
+        ``/hook/claude/user-prompt``.
     """
     router = APIRouter(prefix="/hook/claude", tags=["claude-code"])
 
@@ -149,6 +164,13 @@ def create_claude_router(
         probes may spawn subprocesses.
         """
         scheduler.record_post_action(to_gate_event(hook, "post_action"))
+        return {}
+
+    @router.post("/user-prompt")
+    def user_prompt(hook: ClaudePromptInput) -> dict[str, Any]:
+        """Admit a ``UserPromptSubmit`` prompt turn; the prompt always proceeds (``{}``)."""
+        prompt = hook.prompt if isinstance(hook.prompt, str) else None
+        scheduler.admit_prompt_turn(hook.session_id, prompt)
         return {}
 
     return router

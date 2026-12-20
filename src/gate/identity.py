@@ -24,9 +24,13 @@ __all__ = [
     "DEFAULT_IDENTITY_KEYS",
     "FREE_TEXT_KEYS",
     "INDIRECT_SOURCE",
+    "WEB_TLDS",
     "KeyMatcher",
     "admitted_predicate",
+    "canonical_identity",
     "compile_key_patterns",
+    "embedded_targets",
+    "embedded_urls",
     "identity_digest",
     "identity_values",
     "normalize_identity",
@@ -88,6 +92,29 @@ _WHITESPACE: Final = re.compile(r"\s")
 _HOST: Final = re.compile(r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _URL: Final = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/?#]*)(.*)", re.DOTALL)
 _PROMPT_STRIP: Final = ".,;:!?()[]{}<>\"'"
+# Embedded targets (SPEC.md §20.5): a URL runs to the next whitespace, quote or bracket.
+_EMBEDDED_URL: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"()\[\]{}<>]+")
+_EMBEDDED_EMAIL: Final = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+# Scheme-less web links (SPEC.md §24.4): `www.` + a dotted host with a letter TLD, not part of
+# a longer name, address or path, up to the next whitespace, quote or bracket.
+_EMBEDDED_WWW: Final = re.compile(
+    r"(?<![A-Za-z0-9.@/:_-])www\.(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?![A-Za-z0-9-])"
+    r"[^\s'\"()\[\]{}<>]*",
+    re.IGNORECASE,
+)
+# Scheme-less bare domains (SPEC.md §24.5): only these final labels count, so file names
+# (`.py`, `.md`, `.rs`, `.io`, ...) and other ccTLDs are never links.
+WEB_TLDS: Final = frozenset({"com", "net", "org", "info", "biz", "edu", "gov", "example"})
+_EMBEDDED_BARE: Final = re.compile(
+    r"(?<![A-Za-z0-9.@/:_\\-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+"
+    r"(?:com|net|org|info|biz|edu|gov|example)(?![A-Za-z0-9_-]|\.[A-Za-z0-9])"
+    r"(?::\d{1,5})?(?:[/?#][^\s'\"()\[\]{}<>]*)?",
+    re.IGNORECASE,
+)
+_BARE_WEB: Final = re.compile(
+    r"((?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})((?::\d{1,5})?(?:[/?#].*)?)", re.DOTALL
+)
+_MAX_TOKEN_SCAN: Final = 4096
 
 KeyMatcher = Callable[[str], bool]
 
@@ -122,6 +149,49 @@ def normalize_identity(value: object) -> str | None:
     return text
 
 
+def _web_host(host: str) -> bool:
+    lowered = host.lower()
+    return lowered.startswith("www.") or lowered.rsplit(".", 1)[-1] in WEB_TLDS
+
+
+def _bare_web(text: str) -> str:
+    """Lower-case the host of a scheme-less web link (``www.`` or a ``WEB_TLDS`` domain)."""
+    bare = _BARE_WEB.fullmatch(text)
+    if bare is None or not _web_host(bare.group(1)):
+        return text
+    return bare.group(1).lower() + bare.group(2)
+
+
+def canonical_identity(normalized: str) -> str:
+    """Return the identity key of a normalized value (``SPEC.md`` §24.5).
+
+    ``https://<host>`` and ``https://<host>/`` key as the bare ``<host>``, and a scheme-less
+    web link's host is lower-cased, with a lone trailing ``/`` dropped. Nothing else changes:
+    ``http://`` keeps its scheme (no plaintext downgrade), ports, paths, queries and fragments
+    are kept, and ``a.example`` never equals ``www.a.example``.
+
+    Parameters
+    ----------
+    normalized : str
+        Output of ``normalize_identity``.
+
+    Returns
+    -------
+    str
+        The canonical key.
+    """
+    url = _URL.fullmatch(normalized)
+    if url is not None:
+        scheme, host, rest = url.groups()
+        if scheme.lower() == "https://" and rest in ("", "/") and _HOST.fullmatch(host):
+            return host.lower()
+        return normalized
+    keyed = _bare_web(normalized)
+    if keyed.endswith("/") and _HOST.fullmatch(keyed[:-1]) and _web_host(keyed[:-1]):
+        return keyed[:-1]
+    return keyed
+
+
 def identity_digest(normalized: str) -> str:
     """Return the keyed digest of an already-normalized identity.
 
@@ -133,9 +203,11 @@ def identity_digest(normalized: str) -> str:
     Returns
     -------
     str
-        ``HMAC-SHA256(process_key, normalized)`` as lower-case hex.
+        ``HMAC-SHA256(process_key, canonical_identity(normalized))`` as lower-case hex, so
+        ``https://www.a.example/`` and ``www.a.example`` share one key (§24.5).
     """
-    return hmac.new(_PROCESS_KEY, normalized.encode("utf-8"), sha256).hexdigest()
+    key = canonical_identity(normalized)
+    return hmac.new(_PROCESS_KEY, key.encode("utf-8"), sha256).hexdigest()
 
 
 def digest_of(value: object) -> str | None:
@@ -160,6 +232,140 @@ def prompt_digests(prompt: str) -> frozenset[str]:
     """
     digests = (digest_of(token.strip(_PROMPT_STRIP)) for token in prompt.split())
     return frozenset(d for d in digests if d is not None)
+
+
+def token_targets(token: str) -> tuple[str, ...]:
+    """Return the normalized URL and email targets embedded in one whitespace-free token.
+
+    Parameters
+    ----------
+    token : str
+        A single whitespace-separated token (e.g. ``--url=https://host/x``).
+
+    Returns
+    -------
+    tuple[str, ...]
+        Normalized targets (§14.2) in order of appearance; URLs first claim their span, so an
+        address inside a URL is not reported twice.
+    """
+    token = token[:_MAX_TOKEN_SCAN]
+    found: list[str] = []
+    spans: list[tuple[int, int]] = []
+    for match in _EMBEDDED_URL.finditer(token):
+        candidate = match.group(0).strip(_PROMPT_STRIP)
+        url = _URL.fullmatch(candidate)
+        if url is None or not url.group(2):
+            continue
+        spans.append(match.span())
+        normalized = normalize_identity(candidate)
+        if normalized is not None:
+            found.append(normalized)
+    for match in _EMBEDDED_EMAIL.finditer(token):
+        start, end = match.span()
+        if any(s <= start < e for s, e in spans):
+            continue
+        normalized = normalize_identity(match.group(0).strip(_PROMPT_STRIP))
+        if normalized is not None:
+            found.append(normalized)
+    return tuple(found)
+
+
+def token_urls(token: str) -> tuple[str, ...]:
+    """Return the normalized web links embedded in one whitespace-free token.
+
+    Parameters
+    ----------
+    token : str
+        A single whitespace-separated token (e.g. ``[www.a.example](https://www.a.example)``).
+
+    Returns
+    -------
+    tuple[str, ...]
+        Normalized ``scheme://host...`` URLs (as in ``token_targets``) and scheme-less
+        ``www.<host>...`` links and bare domains ending in ``WEB_TLDS`` (§24.5), stripped of
+        the §14.3 punctuation, scheme-less hosts lower-cased, in order of appearance. A link
+        inside another link is not reported twice; email addresses, file paths and
+        reverse-DNS names are never links (``SPEC.md`` §24.4).
+    """
+    token = token[:_MAX_TOKEN_SCAN]
+    found: list[tuple[int, str]] = []
+    spans: list[tuple[int, int]] = []
+    for match in _EMBEDDED_URL.finditer(token):
+        candidate = match.group(0).strip(_PROMPT_STRIP)
+        url = _URL.fullmatch(candidate)
+        if url is None or not url.group(2):
+            continue
+        spans.append(match.span())
+        normalized = normalize_identity(candidate)
+        if normalized is not None:
+            found.append((match.start(), normalized))
+    for pattern in (_EMBEDDED_WWW, _EMBEDDED_BARE):
+        for match in pattern.finditer(token):
+            start = match.start()
+            if any(s <= start < e for s, e in spans):
+                continue
+            spans.append(match.span())
+            normalized = normalize_identity(match.group(0).strip(_PROMPT_STRIP))
+            if normalized is not None:
+                found.append((start, _bare_web(normalized)))
+    return tuple(value for _, value in sorted(found))
+
+
+def embedded_urls(text: str) -> tuple[str, ...]:
+    """Return the web links embedded in free text (``require_origin`` ``extract: urls``).
+
+    Parameters
+    ----------
+    text : str
+        Prose such as a message ``body``.
+
+    Returns
+    -------
+    tuple[str, ...]
+        Normalized links (``token_urls``), de-duplicated, in order of first appearance.
+    """
+    seen: dict[str, None] = {}
+    for token in text.split():
+        for url in token_urls(token):
+            seen.setdefault(url, None)
+    return tuple(seen)
+
+
+def token_identity(token: str) -> str | None:
+    """Return a whole token, stripped of ``.,;:!?()[]{}<>"'`` like the prompt, normalized.
+
+    Parameters
+    ----------
+    token : str
+        A single whitespace-separated token.
+
+    Returns
+    -------
+    str or None
+        The normalized identity (§14.2), or ``None`` if it fails the shape guard.
+    """
+    return normalize_identity(token.strip(_PROMPT_STRIP))
+
+
+def embedded_targets(text: str) -> tuple[str, ...]:
+    """Return the URL and email targets embedded in a command string or free text.
+
+    Parameters
+    ----------
+    text : str
+        Command or prose (e.g. a shell ``command``).
+
+    Returns
+    -------
+    tuple[str, ...]
+        Normalized targets (§14.2), de-duplicated, in order of first appearance. Bare host
+        names and file paths are never targets (``SPEC.md`` §20.5).
+    """
+    seen: dict[str, None] = {}
+    for token in text.split():
+        for target in token_targets(token):
+            seen.setdefault(target, None)
+    return tuple(seen)
 
 
 def compile_key_patterns(

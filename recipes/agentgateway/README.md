@@ -12,13 +12,36 @@ MCP client ──► agentgateway :3000 ──(tools/call only)──► gate-da
               MCP server :3001/mcp
 ```
 
-## Run it
+## Run it with Docker Compose (two containers)
+
+[`docker-compose.yml`](docker-compose.yml) runs gate-daemon and agentgateway together.
+agentgateway shares gate-daemon's network namespace, so this `agentgateway.yaml` works
+unchanged. gate-daemon listens on loopback only; just the MCP port `3000` is published.
+
+```bash
+cd recipes/agentgateway
+gate init --template mcp-gateway --dir ./policy     # policy/gate.yaml (no hooks file)
+gate lock --config policy/gate.yaml                 # policy/.gate.lock, checked at startup
+chmod 444 policy/gate.yaml policy/.gate.lock
+docker compose up -d
+```
+
+- Point `targets[0].mcp.host` in `agentgateway.yaml` at your MCP server (from inside the
+  container, the host is usually `http://host.docker.internal:3001/mcp`).
+- Optional keys (`GATE_AUDIT_HMAC_KEY`, `GATE_AUDIT_SIGNING_KEY`, `OTEL_EXPORTER_OTLP_HEADERS`)
+  are read from your shell or an untracked `.env` file next to the Compose file, never from the
+  Compose file itself.
+- Audit decisions persist in the `gate-audit` volume (`/data/audit.jsonl`).
+- To deploy it publicly (Fly.io, Railway, a VPS) for Claude, ChatGPT, Gemini or Grok web apps,
+  see [`docs/INTEGRATIONS.md`](../../docs/INTEGRATIONS.md#self-hosted-cloud-mcp-for-web-apps).
+
+## Run it without containers
 
 1. Start gate-daemon with your policy (it listens on `127.0.0.1:8000`):
 
    ```bash
-   pip install -e .
-   GATE_CONFIG=gate.yaml python -m gate.main
+   uv tool install gate-daemon
+   gate up --policy policy/gate.yaml
    ```
 
 2. Start an MCP server with Streamable HTTP on `http://127.0.0.1:3001/mcp`, or change

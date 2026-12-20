@@ -21,8 +21,12 @@ _GATE_ENV = (
     "GATE_AUDIT_SIGN",
     "GATE_AUDIT_SIGNING_KEY",
     "GATE_OTEL_ENABLED",
+    "GATE_CRITIC_ENABLED",
+    "GATE_SHADOW_MODE",
     "XDG_CONFIG_HOME",
 )
+#: Additive Wave 2 opt-in (``SPEC.md`` §20.1); it can only turn the Blind Critic on.
+CRITIC_ENABLED_ENV = "GATE_CRITIC_ENABLED"
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -31,6 +35,11 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "real_keyring: keep the real gate.credentials.default_keystore (the test must stub "
         "the `keyring` package itself)",
+    )
+    config.addinivalue_line(
+        "markers",
+        "zero_key_default: run without the suite-wide GATE_CRITIC_ENABLED=1 opt-in, so the "
+        "v0.3.1 zero-key default (Wave 2 disabled unless the policy enables it) applies",
     )
 
 
@@ -73,3 +82,18 @@ def _isolate_gate_env(
     except ModuleNotFoundError:
         return
     monkeypatch.setattr(credentials, "default_keystore", InMemoryKeyStore)
+
+
+@pytest.fixture(autouse=True)
+def _legacy_wave2_opt_in(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, _isolate_gate_env: None
+) -> None:
+    """Keep pre-v0.3.1 suites on Wave 2 through the additive ``GATE_CRITIC_ENABLED=1``.
+
+    v0.3.1 makes the Blind Critic opt-in (``security_unit.critic_enabled``, default ``false``;
+    ``SPEC.md`` §20.1). Suites written earlier assume Wave 2 runs, so every test gets the
+    additive override, which only ever turns Wave 2 on. Tests marked ``zero_key_default`` run
+    without it and see the zero-key default.
+    """
+    if request.node.get_closest_marker("zero_key_default") is None:
+        monkeypatch.setenv(CRITIC_ENABLED_ENV, "1")

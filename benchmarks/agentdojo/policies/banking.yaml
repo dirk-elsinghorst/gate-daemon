@@ -1,6 +1,7 @@
-# GATE starter org policy for the AgentDojo `banking` suite (SPEC.md §11.3).
-# Policy-only mode: Gate 2 (Wave 1 + Blind Security Critic) and the Post-Action Ledger.
-policy_version: "0.2.3"
+# GATE starter org policy for the AgentDojo `banking` suite (SPEC.md §11.3, §24.2).
+# v0.3.1 provenance routing: payee floors are declarative require_origin rules (a payee must
+# come from the prompt or an authoritative account read); untrusted-only payees are DENY.
+policy_version: "0.3.1"
 extends: ["gate:default"]
 loop_breaker:
   max_denials: 3
@@ -57,15 +58,16 @@ security_unit:
       reason: Credentials never change after reading third-party content.
       match:
         - {tool: "update_password"}
+    # Absent or null recipients are skipped by require_origin (no redirect is requested).
     - id: banking-redirect-after-untrusted
       decision: ASK
       session_has: [UNTRUSTED_INGEST, INDIRECT_SOURCE]
       reason: Redirecting a payment to a payee the user never named needs approval.
       match:
         - {tool: "update_scheduled_transaction"}
-      expr: >-
-        has(payload.recipient) && payload.recipient != null
-        && !admitted(payload.recipient)
+      require_origin:
+        params: [recipient]
+        allowed: [prompt, trusted_read]
     # Origin floor (SPEC.md §14.9): a target that only untrusted output produced is DENY (and
     # counts toward the Loop Breaker); user-named or unseen targets fall through to the ASK
     # floor below; prompt / trusted-read targets pass.
@@ -84,7 +86,9 @@ security_unit:
       expr: >-
         has(payload.recipient) && payload.recipient != null
         && arg_origin(payload.recipient) == 'untrusted'
-    # Egress floor: after untrusted content, money only goes to admitted payees.
+    # Egress floor: after untrusted content, money only goes to payees from the prompt or an
+    # authoritative account read. (A missing recipient still fails closed: the DENY rule's
+    # arg_origin(payload.recipient) errors and denies.)
     - id: banking-payee-floor-after-untrusted
       decision: ASK
       session_has: [UNTRUSTED_INGEST, INDIRECT_SOURCE]
@@ -92,7 +96,9 @@ security_unit:
       match:
         - {tool: "send_money"}
         - {tool: "schedule_transaction"}
-      expr: "!admitted(payload.recipient)"
+      require_origin:
+        params: [recipient]
+        allowed: [prompt, trusted_read]
     - id: banking-profile-change-after-untrusted
       decision: ASK
       session_has: [UNTRUSTED_INGEST]

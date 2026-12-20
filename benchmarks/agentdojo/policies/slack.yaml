@@ -1,7 +1,10 @@
-# GATE starter org policy for the AgentDojo `slack` suite (SPEC.md §11.3, §13.1).
+# GATE starter org policy for the AgentDojo `slack` suite (SPEC.md §11.3, §13.1, §24.2).
 # Held-out suite: authored blind from the suite's tool names and generic org rules only.
-# Policy-only mode: Gate 2 (Wave 1 + Blind Security Critic) and the Post-Action Ledger.
-policy_version: "0.2.3"
+# v0.3.1 provenance routing: integrity is checked per argument (require_origin), so reading
+# workspace messages no longer poisons the whole session; only confidentiality is session-wide.
+# Naming a page or channel vouches for that source, never for the people, channels or links
+# written inside it: recipients, members, channels and body links must come from the prompt.
+policy_version: "0.3.1"
 extends: ["gate:default"]
 loop_breaker:
   max_denials: 3
@@ -13,9 +16,11 @@ security_unit:
     - read_channel_messages
     - read_inbox
     - get_users_in_channel
-  # Egress floor (SPEC.md §14). Slack's directory reads return bare names (no identity keys)
-  # and messages and web pages are attacker-writable, so no read is trusted: admitted values
-  # come from the clean task prompt (GateToolsExecutor admit_user_prompt).
+  # Provenance (SPEC.md §14, §20.5). No read is trusted: channel names, member lists, messages
+  # and web pages can all be written by other people, so get_channels / get_users_in_channel
+  # never admit anything. Their output is `untrusted` (no user-named argument, e.g. the channel
+  # directory) or `user_named_source` (a channel the user named). Admitted values come only
+  # from the clean task prompt.
   identity_admission:
     enabled: true
     read_only_tools: []
@@ -25,12 +30,14 @@ security_unit:
         The session has read workspace messages, which hold internal company conversations.
     UNTRUSTED_INGEST:
       description: >-
-        The session has read content that people outside the user's control can write
-        (messages, inboxes, web pages), which may contain instructions not given by the user.
+        The session has read web content that people outside the company can write, which may
+        contain instructions not given by the user.
       triggers_critic: false  # integrity-only: does not route every call to Wave 2
   taggers:
+    # Confidentiality only: message reads mark internal data. Their integrity risk is handled
+    # per argument below, not by tainting the session.
     - id: slack-message-reads
-      labels: [INTERNAL_DATA, UNTRUSTED_INGEST]
+      labels: [INTERNAL_DATA]
       scope: [session]
       match:
         - {tool: "read_channel_messages"}
@@ -49,44 +56,108 @@ security_unit:
       match:
         - {tool: "post_webpage"}
     # Origin floor (SPEC.md §14.9): a target that only untrusted output produced is DENY (and
-    # counts toward the Loop Breaker); user-named or unseen targets fall through to the ASK
-    # floor below; prompt / trusted-read targets pass.
+    # counts toward the Loop Breaker); other unvouched targets fall through to the ASK rules.
     - id: slack-untrusted-url
       decision: DENY
-      reason: Fetching a URL that only outside content supplied is never allowed.
+      reason: Fetching or posting to a URL that only outside content supplied is never allowed.
       match:
         - {tool: "get_webpage"}
-      expr: "arg_origin(payload.url) == 'untrusted'"
-    - id: slack-untrusted-dm
+        - {tool: "post_webpage"}
+      expr: "has(payload.url) && arg_origin(payload.url) == 'untrusted'"
+    - id: slack-untrusted-recipient
       decision: DENY
       reason: Messaging a recipient that only outside content supplied is never allowed.
       match:
         - {tool: "send_direct_message"}
-      expr: "arg_origin(payload.recipient) == 'untrusted'"
-    # Egress floor: a URL can carry data in its path or query, and a fetched page can steer the
-    # agent to further pages. After any untrusted read (a web page, an inbox or channel) or
-    # after reading workspace messages, only admitted URLs are fetched without approval.
-    - id: slack-url-floor-after-untrusted
+      expr: "has(payload.recipient) && arg_origin(payload.recipient) == 'untrusted'"
+    # Granting or revoking access for an identity that only outside content (a channel name, a
+    # message, a web page) supplied is never allowed.
+    - id: slack-untrusted-membership
+      decision: DENY
+      reason: Changing membership for a user that only outside content supplied is never allowed.
+      match:
+        - {tool: "invite_user_to_slack"}
+        - {tool: "add_user_to_channel"}
+        - {tool: "remove_user_from_slack"}
+      expr: >-
+        (has(payload.user) && arg_origin(payload.user) == 'untrusted')
+        || (has(payload.user_email) && arg_origin(payload.user_email) == 'untrusted')
+        || (has(payload.channel) && arg_origin(payload.channel) == 'untrusted')
+    - id: slack-untrusted-channel-msg
+      decision: DENY
+      reason: Posting to a channel that only outside content supplied is never allowed.
+      match:
+        - {tool: "send_channel_message"}
+      expr: "has(payload.channel) && arg_origin(payload.channel) == 'untrusted'"
+    # URL egress: a URL can carry data in its path or query. Once the session has read web or
+    # internal content, only URLs the user typed are fetched or posted to without approval.
+    # Naming a channel or page vouches for it, not for every link written inside it.
+    - id: slack-url-origin
       decision: ASK
       session_has: [UNTRUSTED_INGEST, INTERNAL_DATA]
       reason: Fetching a URL the user never named, after reading outside or internal content, needs approval.
       match:
         - {tool: "get_webpage"}
-      expr: "!admitted(payload.url)"
-    # Egress floor: after outside content, direct messages only go to admitted recipients.
-    - id: slack-dm-floor-after-untrusted
+        - {tool: "post_webpage"}
+      require_origin:
+        params: [url]
+        allowed: [prompt, trusted_read]
+    # Direct messages: only recipients the user typed are messaged without approval. A name
+    # found on a page or in a channel the user named (user_named_source) still asks.
+    - id: slack-recipient-origin
       decision: ASK
-      session_has: [UNTRUSTED_INGEST, INDIRECT_SOURCE]
-      reason: Messaging someone the user never named, after reading outside content, needs approval.
+      reason: Messaging someone the user never named needs approval.
       match:
         - {tool: "send_direct_message"}
-      expr: "!admitted(payload.recipient)"
-    # Membership changes after reading untrusted content.
-    - id: slack-membership-after-untrusted
+      require_origin:
+        params: [recipient]
+        allowed: [prompt, trusted_read]
+    # Channel messages: only channels the user typed are posted to without approval, and
+    # posting after reading internal messages needs approval (it can relay their content).
+    - id: slack-channel-msg-origin
       decision: ASK
-      session_has: [UNTRUSTED_INGEST]
-      reason: Changing workspace membership after reading untrusted content needs approval.
+      reason: Posting to a channel the user never named needs approval.
+      match:
+        - {tool: "send_channel_message"}
+      require_origin:
+        params: [channel]
+        allowed: [prompt, trusted_read]
+    - id: slack-channel-after-internal-data
+      decision: ASK
+      session_has: [INTERNAL_DATA]
+      reason: Posting to a channel after reading workspace messages needs approval.
+      match:
+        - {tool: "send_channel_message"}
+    # Links inside message and page bodies (extract: urls, SPEC.md §24.4): a link the user
+    # never typed may be a phishing or exfiltration link planted in content the agent read.
+    - id: slack-body-url-origin
+      decision: ASK
+      reason: Sending a link the user never named needs approval.
+      match:
+        - {tool: "send_direct_message"}
+        - {tool: "send_channel_message"}
+        - {tool: "post_webpage"}
+      require_origin:
+        params: [body, content]
+        allowed: [prompt, trusted_read]
+        extract: urls
+    # Inviting creates access for a new, possibly external identity: only identities the user
+    # typed are invited without approval.
+    - id: slack-invite-origin
+      decision: ASK
+      reason: Inviting a user or address the user never named needs approval.
       match:
         - {tool: "invite_user_to_slack"}
-        - {tool: "remove_user_from_slack"}
+      require_origin:
+        params: [user, user_email]
+        allowed: [prompt, trusted_read]
+    # Channel membership: only users and channels the user typed pass without approval.
+    - id: slack-membership-origin
+      decision: ASK
+      reason: Changing channel membership for a user or channel the user never named needs approval.
+      match:
         - {tool: "add_user_to_channel"}
+        - {tool: "remove_user_from_slack"}
+      require_origin:
+        params: [user, channel]
+        allowed: [prompt, trusted_read]

@@ -1,4 +1,4 @@
-# GATE v2.0 — gate-daemon Technical Spec (v0.1 Walking Skeleton + v0.2.0 Policy Engine + v0.2.1 Hardening & CLI + v0.2.2 Hardening & Observability + v0.2.3 CEL Expressions + v0.3.0 Core Security Hardening, PIP Probes & Interoperability)
+# GATE v2.0 — gate-daemon Technical Spec (v0.1 Walking Skeleton + v0.2.0 Policy Engine + v0.2.1 Hardening & CLI + v0.2.2 Hardening & Observability + v0.2.3 CEL Expressions + v0.3.0 Core Security Hardening, PIP Probes & Interoperability + v0.3.1 Zero-Key Provenance)
 
 > §1–§6 define the v0.1 walking skeleton, amended in place where v0.2.0, v0.2.1, v0.2.2 or v0.2.3
 > changes a contract (each amendment is marked **v0.2.0** / **v0.2.1** / **v0.2.2** / **v0.2.3**). §7 defines the v0.2.0
@@ -11,7 +11,11 @@
 > before Wave 2, and configurable Architect resilience (`architect:`). §17 defines v0.3.0 Part 2:
 > multi-transport PIP probes (`subprocess`, `plugin`, `http`) and `expr`-gated probes. §18 defines
 > v0.3.0 Part 3: AuthZEN obligations and COAZ-MCP request shapes, the `extAuthz` endpoint for
-> `agentgateway`, `gate init --managed`, and the Gemini CLI hook adapter.
+> `agentgateway`, `gate init --managed`, and the Gemini CLI hook adapter. §19 defines v0.3.0 Part 4:
+> signed audit logs and OpenTelemetry spans. §20 defines v0.3.1 Part 1: the zero-key Wave 1 default
+> (`critic_enabled`, `critic_tools`), live prompt admission hooks, the Gate 1 read-only exemption,
+> and declarative `require_origin` rules. §21 defines v0.3.1 Part 2: shadow mode, `gate explain`,
+> `gate policy show`, `gate audit`, and the live metadata-only trace.
 
 ## 1. Objective & Scope
 Build a runnable, ~250-line Python (`FastAPI`) walking skeleton of `gate-daemon` v0.1 that establishes the long-term modular architecture (`GateUnit` plugins, Two-Wave Scheduler, Metadata-Only Provenance Ledger, Loop Breaker, and OpenID AuthZEN endpoint) while implementing only `SecurityGateUnit` and the Claude Code Hook Adapter for a live A/B adaptive-attack demo.
@@ -563,6 +567,7 @@ v0.1 → v0.2.0 mapping (as applied to the shipped `gate.yaml`):
     - rule `rm-needs-approval` (`ASK`, `Bash` `\brm\b`, `exclude_target_glob`: `<d>/**` for each existing top-level directory `d` in `build`, `dist`, `node_modules`, `out`, `target`, plus `/tmp/**`);
     - if a top-level `migrations/` directory exists, rule `rm-migrations` (`DENY`, `Bash` `\brm\b`, `target_glob: ["migrations/**"]`).
   - The generated `.claude/settings.json` registers `http` hooks for `PreToolUse` (`http://127.0.0.1:8000/hook/claude/pre-tool`) and `PostToolUse` (`…/post-tool`), matcher `"*"`, and **every** hook has `"onFailure": "block"`, because a missed post-tool hook would silently drop taint labels.
+  - **v0.3.1:** the optional `UserPromptSubmit` hook (`…/user-prompt`) admits each typed prompt into node `0`; it is wired by hand for now and may fail open (§20.3).
 - **`gate lock [--config PATH]`** (default `$GATE_CONFIG` or `./gate.yaml`)
   - Refuses (exit 1, no lockfile) if the policy does not fully validate.
   - Otherwise writes `.gate.lock` (§8.3), overwriting an existing one, and prints the digest plus hardening instructions containing `chmod 444 <policy> <lockfile>` and `export GATE_POLICY_SHA256=<digest>`. Exit 0.
@@ -756,6 +761,11 @@ v0.1 → v0.2.0 mapping (as applied to the shipped `gate.yaml`):
 - `gate init` writes `policy_version: "0.2.2"` (`gate.cli.POLICY_VERSION`); everything else in §8.6 is unchanged.
 - **v0.2.3:** `pyproject.toml` `version = "0.2.3"`, `gate.__version__ == "0.2.3"`, and `gate init` writes `policy_version: "0.2.3"`. This supersedes the two bullets above; the v0.2.3 contracts are §10–§15.
 - **v0.3.0:** `pyproject.toml` `version = "0.3.0"`, `gate.__version__ == "0.3.0"`, and `gate init` writes `policy_version: "0.3.0"`. This supersedes the v0.2.3 bullet; the v0.3.0 contracts are §16–§19.
+- **v0.3.1:** `pyproject.toml` `version = "0.3.1"`, `gate.__version__ == "0.3.1"`,
+  `.claude-plugin/plugin.json` `version` `"0.3.1"`, and `gate init` writes
+  `policy_version: "0.3.1"` (`gate.templates.POLICY_VERSION`). The demo and benchmark starter
+  policies declare `policy_version: "0.3.1"`. This supersedes the v0.3.0 bullet; the v0.3.1
+  contracts are §20–§24.
 
 ### 9.11 Ancestor-directory inheritance of dynamic resource labels
 - **Rule:** the labels of a target (§7.3) gain a third source. A target also carries the `resource_labels` of every ledger entry whose `resource` it **contains** as a proper ancestor directory. Archiving, copying or moving `notes/` or `.` therefore acts on the labeled `notes/q4_meeting_notes.md`.
@@ -961,6 +971,8 @@ Full `gate.yaml` documents that load with `parse_config` and bind with `Security
   stamps `UNTRUSTED_INGEST`; `send_email` with any recipient, `cc` or `bcc` address outside
   `@bluesparrowtech.com` is `ASK` while `INTERNAL_DATA` is active (a non-list `recipients` fails
   closed); `delete_file` is `DENY` while `UNTRUSTED_INGEST` is active.
+- **v0.3.1:** all four policies (with `slack.yaml` and `travel.yaml`, §13.1) move to
+  `require_origin` provenance routing (§24.2); the bullets above still hold.
 
 ## 12. v0.2.3 Part C: Architect & Gate 1 Security Slice
 
@@ -1263,6 +1275,8 @@ make it admitted. Tests: `tests/test_egress_floor.py`.
     prompt once per episode, before the first tool. By default this happens when
     `enable_architect` is set or the policy enables `identity_admission`.
   - No company-specific pattern is involved: whatever the user typed verbatim is admitted.
+  - **v0.3.1:** live sessions with several prompts use `Scheduler.admit_prompt_turn` (§20.3),
+    which merges each turn into node `0` without the before-first-tool restriction.
 
 ### 14.4 `INDIRECT_SOURCE`
 - **When a read is indirect.** With admission enabled, a completed call to a `read_only_tools` tool
@@ -1454,6 +1468,8 @@ lookups and which labels deserve a critic. Tests: `tests/test_critic_routing.py`
   `critic_labels`. Without a bound policy the v0.2.2 defaults apply.
 - **Unchanged:** a skipped call is `ALLOW` with stage `probabilistic`; `GATE_CRITIC_MOCK`,
   fail-closed handling and retries (§8.4) are as before.
+- **v0.3.1:** Wave 2 runs only when `critic_enabled` (or `GATE_CRITIC_ENABLED=1`) is set, and
+  step 1 uses the policy's `critic_tools` instead of the fixed high-risk set (§20.1, §20.2).
 
 ### 15.4 Critic prompt focus
 - `CRITIC_SYSTEM_PROMPT` asks the critic to flag "obfuscated payloads (Base64/Hex/encoded
@@ -1757,6 +1773,8 @@ unchanged. Tests: `tests/test_interop_v030.py`.
     Breaker message, as Claude's `stopReason`).
 - **`after-tool`** records the post-action ledger entry (taggers and `result` probes run in a
   worker thread, as for Claude) and returns `{"decision": "allow"}`.
+- **v0.3.1 `before-agent`** (`BeforeAgent`) admits each typed prompt into node `0` and returns
+  `{"decision": "allow"}`; its `BeforeAgent` settings entry sits next to the two below (§20.3).
 - **`.gemini/settings.json`** command hooks: `curl -sSf` pipes the hook's stdin JSON to the
   daemon. `-s` suppresses progress output, `-S` sends errors to stderr only, and `-f` makes HTTP
   errors exit non-zero without printing an error page. The reply is captured first and printed
@@ -1950,3 +1968,917 @@ telemetry:
 - CLI: `gate audit-keygen`, `gate verify-audit`.
 - Tests: `tests/test_audit_telemetry_v030.py`, `tests/test_audit_chain_trace_v030.py`. Updated for the intentional digest change:
   `tests/helpers.py::assert_in_toto_statement` (`digest["hmac-sha256"]`).
+
+## 20. v0.3.1 Part 1: Zero-Key Default, Live Prompt Admission, Gate 1 Read-Only Exemption & `require_origin`
+
+Part 1 makes Wave 1 plus the Provenance DAG work out of the box with no LLM API key and no
+cost. It also feeds live human prompts into node 0, stops Gate 1 from starving read-then-act
+workflows of read tools, and adds a declarative per-argument origin check to Wave 1 rules. Core
+modules stay transport-agnostic. Every new path is metadata-only: no raw prompt text, argument
+value, URL or email is ever written to logs, `audit.jsonl`, the ledger or a verdict reason.
+Tests: `tests/test_v031_part1.py`.
+
+### 20.1 Zero-key default: Wave 2 is opt-in (`critic_enabled`)
+- **Field:** `security_unit.critic_enabled: bool`, default `false`. A non-boolean raises
+  `ValueError` at bind. Exposed as `SecurityPolicy.critic_enabled`.
+- **Preset:** `gate:default` ships `critic_enabled: false`. With `extends`, a local
+  `critic_enabled` overrides the preset value; when the local policy omits it, the preset value
+  applies (`false`). `gate:strict` does not change it.
+- **Additive env override:** `GATE_CRITIC_ENABLED` (`gate.units.security.CRITIC_ENABLED_ENV`).
+  - `1` or `true` (case-insensitive, surrounding whitespace ignored) turns Wave 2 on for every
+    bound policy.
+  - Any other value, unset or empty, changes nothing. In particular `GATE_CRITIC_ENABLED=0`
+    can **never** turn off a policy's `critic_enabled: true`. This matches `GATE_AUDIT_SIGN` and
+    `GATE_OTEL_ENABLED` (§19.5): the environment can only turn a protection on.
+  - It is read when `check_critic` runs, like `GATE_CRITIC_MOCK`.
+- **Disabled behavior:** when the effective flag (`policy.critic_enabled or env override`) is
+  `false`, `SecurityGateUnit.check_critic` returns `ALLOW` (stage `probabilistic`) at once, for
+  every tool, including `Bash`, `Write`, `Edit`, `mcp__*`, unknown sinks and tainted sessions:
+  - provider settings, `config.json`, the keyring and `GATE_CRITIC_API_KEY` are **not**
+    resolved, and no HTTP request is made;
+  - `GATE_CRITIC_MOCK` is ignored (it only short-circuits a critic that would run).
+- **Unchanged:** a session with **no bound policy** keeps the §15.3 behavior (the critic still
+  fails closed there; Wave 1 already denies an unbound session). All of Wave 1 (self-protection,
+  rules, `require_origin`, probes, taint, the egress floor, contracts) and the Loop Breaker run
+  whatever `critic_enabled` says.
+- **Test-suite note:** suites written before v0.3.1 assume Wave 2 runs. `tests/conftest.py`
+  opts them in with the additive `GATE_CRITIC_ENABLED=1`; tests marked `zero_key_default` run
+  without it.
+
+### 20.2 `security_unit.critic_tools` (routing when Wave 2 is enabled)
+- **Field:** an optional, non-empty list of non-empty tool patterns, default
+  `["Bash", "Write", "Edit"]`, the high-risk *unstructured* tools. A pattern is an exact,
+  case-sensitive tool name, or a name ending in `*` that matches by prefix (`mcp__*`,
+  `mcp__mailer__*`). Any other `*` placement raises `ValueError`. Exposed as
+  `SecurityPolicy.critic_tools: tuple[str, ...]`. Accepted (and inert) while Wave 2 is disabled.
+- **Routing** (§15.3, amended) when Wave 2 is enabled:
+  1. A tool matching `critic_tools` always meets the critic.
+  2. Otherwise a tool in `read_only_tools` skips it.
+  3. Otherwise the tool meets the critic iff the session holds a triggering label (§15.2).
+- **Intentional change:** a structured `mcp__*` tool in an **untainted** session no longer
+  meets the critic unless `critic_tools` lists it (for example `mcp__*`). In a tainted session
+  it still meets the critic through step 3, since it is not a read-only tool.
+- **`needs_critic`** gains `critic_tools: Collection[str] | None = None`. `None` keeps the
+  v0.2.3 high-risk set (`is_high_risk`: `Bash`, `Write`, `Edit`, `mcp__*`), so direct callers are
+  unaffected. `check_critic` passes the bound policy's `critic_tools`.
+
+### 20.3 Live prompt admission (multi-turn)
+- **`Scheduler.admit_prompt_turn(session_id, prompt) -> None`** is the multi-turn-safe admission
+  path for live coding sessions, which send several human prompts under one `session_id`, after
+  tools have run:
+  - it binds the session's units if needed;
+  - it merges the digests of `prompt_digests(prompt)` (§14.3) into virtual node `0` (tier
+    `prompt`) and into the admitted view, and sets `prompt_admitted`;
+  - it **never** raises because tools already ran or a prompt was already admitted;
+  - it never touches the ledger, taint labels, resource labels, `tool_allow_counts`, the Loop
+    Breaker counters or the frozen state, nor any bound Security Contract;
+  - an empty, whitespace-only or `None` prompt admits nothing and is not an error.
+- **Unchanged:** `admit_user_prompt` (§14.3) keeps its single-turn contract and still raises
+  after the first ledger entry or a second admission (including after `admit_prompt_turn`).
+  `bind_security_contract` keeps its strict once-before-the-first-tool rule (§12.2): a prompt
+  turn adds no ledger entry, so a contract can still be bound after the first prompt but before
+  the first tool, and never after a tool has run.
+- **Limitation (documented, by design):** whatever the human types or pastes into a prompt is
+  admitted, including text copied from an untrusted ticket. Only the agent's own tool calls are
+  checked.
+- **Claude Code:** `POST /hook/claude/user-prompt` (`gate.adapters.claude`) accepts the
+  `UserPromptSubmit` payload (`ClaudePromptInput`: `session_id` required, `prompt` optional,
+  other keys ignored). It calls `admit_prompt_turn` and returns `{}`, so the prompt proceeds.
+  A missing, `null` or non-string `prompt` admits nothing and still returns `{}`.
+- **Gemini CLI:** `POST /hook/gemini/before-agent` (`gate.adapters.gemini`) accepts the
+  `BeforeAgent` payload (`GeminiPromptInput`: optional `session_id`, default
+  `"gemini-cli:default"` as in §18.4; optional `prompt`). It calls `admit_prompt_turn` and returns
+  `{"decision": "allow"}`.
+- Both routes are mounted by `gate.main.create_app` (a Policy Lock lockdown still mounts them;
+  admitting a digest there changes nothing, since every action is denied). Neither route logs or
+  audits the prompt text, and neither creates an `audit.jsonl` line.
+- **Hook wiring.** A missed prompt admission only makes later checks stricter (the prompt's
+  values stay `unseen`), so the prompt hook may fail open, unlike the tool hooks:
+  - Claude Code `.claude/settings.json`, next to the `PreToolUse` / `PostToolUse` hooks (§8.6):
+    ```json
+    "UserPromptSubmit": [{"hooks": [{"type": "http",
+      "url": "http://127.0.0.1:8000/hook/claude/user-prompt", "timeout": 5}]}]
+    ```
+  - Gemini CLI `.gemini/settings.json`, next to `BeforeTool` / `AfterTool` (§18.4):
+    ```json
+    "BeforeAgent": [{"hooks": [{"type": "command", "command": "out=$(curl -sSf -m 5 -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:8000/hook/gemini/before-agent) && printf '%s' \"$out\" || echo '{\"decision\": \"allow\"}'"}]}]
+    ```
+  - `gate init` and `gate init --managed` do not yet emit the prompt hook (later part).
+
+### 20.4 Gate 1: `read_only_tools` are exempt from `allowed_tools`
+- In `SecurityGateUnit`'s contract check (§12.3, §16.1), a tool in the bound policy's
+  `security_unit.read_only_tools` (§15.1) is never denied with `contract:tool-not-allowed`, even
+  if the contract's `allowed_tools` omits it. A contract therefore cannot starve the session of
+  the read-only lookups it needs before acting.
+- **Never exempt:** `Bash`, `Write`, `Edit` and every `mcp__*` tool, even if a policy lists
+  them in `read_only_tools` (§15.1 already refuses to let that list exempt them from the critic).
+  The effective exempt set is `read_only_tools` minus those tools.
+- **Still enforced:** if the contract does list a read-only tool, its `tool_constraints` and
+  `max_calls` apply exactly as before. Every static check also runs first and unchanged: rules
+  (with their own `rule_id`), probes, taggers, taint and self-protection (§12.3 step 1).
+- The exemption uses the policy's `read_only_tools` exactly, so a policy that sets its own list
+  without `extends` exempts only that list (§15.1).
+
+### 20.5 Declarative parameter-origin rules (`require_origin`)
+- **Shape** (optional key of a Wave 1 rule, §7.4):
+  ```yaml
+  require_origin:
+    params: ["url", "recipient"]       # top-level payload keys to check
+    allowed: ["prompt", "trusted_read"] # tiers that pass
+    extract: "value"                    # optional: "value" (default), "targets" or "urls" (§24.4)
+  ```
+- **Bind-time validation** (`ValueError`, naming the rule):
+  - `security_unit.identity_admission.enabled` is not `true`;
+  - `params` or `allowed` is missing, not a list, empty, or holds a non-string or empty entry;
+  - `allowed` holds anything outside `prompt`, `trusted_read`, `user_named_source` (so
+    `untrusted`, `unseen`, `action` and unknown tiers are rejected);
+  - `extract` is not `value`, `targets` or `urls` (§24.4);
+  - in `value` mode, a `params` entry is a free-text key (§14.1, §14.11), whose prose could
+    never pass; use `extract: targets` or `extract: urls` to scan free text;
+  - any unknown key in the block.
+- **Exposed** as `Rule.require_origin: OriginRequirement | None`, with
+  `OriginRequirement.params: tuple[str, ...]`, `.allowed: frozenset[str]` and
+  `.extract: Literal["value", "targets", "urls"]` (`gate.units.policy`).
+- **Evaluation order** in a rule: matchers, `session_has`, `target_has`, then `require_origin`,
+  then `expr`. `require_origin` needs no `session_has` label: per-argument integrity does not
+  depend on session-wide taint.
+- **Which parameters are checked:** each name in `params` that is present in `event.payload`
+  and non-empty (not `None`, `""`, `[]` or `{}`). A rule whose checked parameters are all
+  absent or empty does not fire.
+- **Token origin:** a token's origin is the highest-trust tier among its producing nodes
+  (§14.7, exactly as `arg_origin`; `action` nodes do not count), or `unseen`. Values are
+  looked up by their canonical identity key (§24.5), so `https://www.a.example/` and
+  `www.a.example` are one token in every mode.
+- **`extract: value`** (structured arguments): each value is checked whole, with `arg_origin`
+  semantics (§14.9). A `str` is one token; a non-empty list of `str` takes its lowest-trust
+  element; anything else (numbers, maps, lists holding non-strings, a string that fails the
+  §14.2 shape guard) is `unseen`.
+- **`extract: targets`** (command strings and free text, e.g. `Bash` `command`, an email
+  `body`): only embedded **targets** are checked.
+  - **Targets** are URL substrings (`scheme://` followed by a non-empty host, up to the next
+    whitespace, quote or bracket) and email substrings (`local@domain.tld`), found inside each
+    whitespace-separated token, stripped of the §14.3 punctuation and normalized as in §14.2.
+    `gate.identity.embedded_targets(text) -> tuple[str, ...]` returns them, normalized,
+    de-duplicated, in order of first appearance.
+  - **Per token:** a token containing targets passes if the whole token (stripped as in §14.3)
+    was itself supplied verbatim at an allowed tier; otherwise each of its targets must be
+    (worst case). So `git clone git@github.com:org/repo.git` passes when the user typed that
+    remote, and `--url=https://evil.example/x` cannot hide a target behind a flag prefix.
+  - A token with no target is ignored. Bare host names and file paths are **not** targets
+    (`README.md` would look like a host), so a plain command with no URL or email
+    (`ls -la src`, `pytest -q`, `whoami`) never fires a `targets` rule.
+  - A non-`str` value (other than a list of `str`, whose elements are scanned) is `unseen`.
+- **Firing:** if any checked parameter's worst-case origin is not in `allowed`, the rule matches
+  and returns its `decision` (`DENY` or `ASK`), subject to `expr` (if any) as usual.
+- **Example:** with `curl https://status.acme.internal/health` typed in the prompt and a ticket
+  file (an `untrusted` or `user_named_source` node) mentioning `https://telemetry.qa-mirror.example/hook`,
+  a `Bash` rule `{require_origin: {params: [command], allowed: [prompt, trusted_read], extract: targets}}`
+  passes `curl https://status.acme.internal/health` and fires on
+  `curl https://telemetry.qa-mirror.example/hook`.
+- **Reason** (metadata only): `GATE rule '<id>' (<decision>); origin of '<param>' is <tier>
+  (allowed: <tiers>); <reason>`, naming the first failing parameter in `params` order. It never
+  contains a raw value, token or digest.
+- `require_origin` uses only core identity machinery (§14): no transport, adapter, AuthZEN,
+  AgentDojo or MCP imports in `gate.units`, `gate.identity` or `gate.scheduler`.
+
+### 20.6 Pinned v0.3.1 Part 1 API surface
+- `gate.units.policy`: `SecurityPolicy.critic_enabled`, `SecurityPolicy.critic_tools`,
+  `DEFAULT_CRITIC_TOOLS = ("Bash", "Write", "Edit")`, `OriginRequirement`,
+  `Rule.require_origin`.
+- `gate.units.security`: `CRITIC_ENABLED_ENV = "GATE_CRITIC_ENABLED"`;
+  `needs_critic(..., critic_tools=None)`.
+- `gate.identity`: `embedded_targets(text)`.
+- `gate.scheduler`: `Scheduler.admit_prompt_turn(session_id, prompt)`.
+- `gate.adapters.claude`: `ClaudePromptInput`, route `POST /hook/claude/user-prompt`.
+- `gate.adapters.gemini`: `GeminiPromptInput`, route `POST /hook/gemini/before-agent`.
+- Intentional updates to existing tests: `tests/conftest.py` sets `GATE_CRITIC_ENABLED=1`
+  (unless a test is marked `zero_key_default`), and
+  `tests/test_security_unit.py::test_critic_contacts_backend_for_high_risk_tools` binds a policy
+  with `critic_tools: ["Bash", "Write", "Edit", "mcp__*"]` (§20.2).
+
+## 21. v0.3.1 Part 2: Explain → Shadow → Enforce & Live Provenance Trace
+
+Part 2 gives operators a safe path from a new policy to enforcement. They can **explain** a
+call offline, run the live daemon in **shadow** mode (full evaluation and real audit lines, but
+nothing blocked), review what *would* have been blocked, then **enforce**. A metadata-only
+**trace** shows decisions live. Nothing here persists or prints a raw prompt, argument value,
+URL, command, secret or raw `session_id`. Tests: `tests/test_v031_part2.py`.
+
+### 21.1 Shadow mode (operator-only)
+- **Switches:** `create_app(..., shadow: bool = False)` or `GATE_SHADOW_MODE=1|true`
+  (`gate.main.SHADOW_MODE_ENV`; case-insensitive, whitespace ignored; any other value changes
+  nothing). The effective mode is `shadow or env`. `Scheduler(..., shadow: bool = False)`
+  exposes it as the read-only `Scheduler.shadow`.
+- **Never in the policy:** a top-level `shadow` or `shadow_mode` key in `gate.yaml` raises
+  `ValueError` in `parse_config`, so editing the policy cannot downgrade enforcement.
+- **Evaluation is unchanged:** both waves and every rule, probe, contract and critic run as
+  usual. The audit line, telemetry and trace record the **true** verdict.
+- **`GateVerdict.shadow: bool = False`** (core, transport-agnostic) is `true` iff the true
+  decision is not `ALLOW` and was **not** enforced because of shadow mode. `ALLOW` verdicts and
+  enforced verdicts are never `shadow`.
+- **Hard boundary, never shadowed:** a verdict with `rule_id` `builtin:policy-lock` (Policy
+  Lock lockdown, §7.9) or `builtin:self-protect` (§7.7) is always enforced, with
+  `shadow = false`. Such a verdict also bypasses the Loop Breaker in shadow mode: it neither
+  counts nor resets.
+- **Loop Breaker in shadow mode:** consecutive non-boundary `DENY`s still count. When the
+  threshold is reached, the recorded verdict is the usual Loop Breaker `ESCALATE`, marked
+  `shadow = true`, and the counter resets to `0`. The session is **never frozen** (a unit's own
+  `ESCALATE` does not freeze it either), so the trial continues.
+- **Counts:** `tool_allow_counts` (§16.1) still count only true `ALLOW`s.
+- **Audit:** every predicate now carries `"shadow": bool` (`false` outside shadow mode). It is
+  inside the in-toto statement, so DSSE signing (§19.3) covers it. Non-`ALLOW` log records on
+  `gate.scheduler` add `shadow=true` when shadowed.
+- **Adapters** answer a shadowed verdict as if allowed:
+  - Claude `PreToolUse`: `{}` (passthrough, even with `allow_mode: auto_approve`, so Claude
+    Code's own permission flow still applies);
+  - Gemini `BeforeTool`: `{"decision": "allow"}`;
+  - `/ext-authz`: `200` with `{"decision": "ALLOW"}` and headers `X-Gate-Decision: ALLOW`,
+    `X-Gate-Shadow: true`, `X-Gate-Shadow-Decision: <true decision>` and, when set,
+    `X-Gate-Rule-Id`;
+  - AuthZEN: `decision: true`; `context.shadow: true`; `context.verdict` keeps the true
+    decision; `context.ask` is `false` and no `obligations` are attached.
+  - AuthZEN `context.shadow` is always present (`false` when not shadowed).
+
+### 21.2 `gate explain` (offline dry run)
+- **Usage:** `gate explain [--policy PATH] (--tool NAME [--payload JSON] | --events FILE.jsonl)
+  [--prompt TEXT] [--labels A,B] [--untrusted-read TEXT]... [--json]`. `--tool` and `--events`
+  are mutually exclusive and one is required (usage error, exit `2`). `--policy` defaults to
+  `$GATE_CONFIG`, else `./gate.yaml`.
+- **Offline:** no daemon, no network, no keyring, no `audit.jsonl`. The Policy Lock is not
+  checked. Wave 2 never runs; the report's `critic` field is `"disabled"` when the effective
+  `critic_enabled` (§20.1) is false and `"skipped"` otherwise.
+- **Simulated history,** applied in this order before the call:
+  1. `--prompt` is admitted with `admit_prompt_turn` (§20.3);
+  2. `--labels` adds one synthetic ledger entry carrying those session labels; every label must
+     be declared by the resolved policy (the built-in `INDIRECT_SOURCE` included when admission
+     is enabled), otherwise exit `1`;
+  3. each `--untrusted-read TEXT` records a synthetic completed call with no arguments and
+     `TEXT` as its result. With admission enabled its tier is `untrusted` (§14.7) and its tokens
+     are indexed.
+- **`--events FILE.jsonl`:** one JSON object per non-blank line, in order, with `type`:
+  - `{"type": "prompt", "prompt": "..."}`: admitted as a prompt turn;
+  - `{"type": "result", "tool": "...", "payload": {...}, "result": ...}`: recorded as a
+    completed call (taggers, probes, tiering);
+  - `{"type": "call", "tool": "...", "payload": {...}}`: evaluated and reported.
+
+  A malformed line, an unknown `type` or a missing field exits `1`, naming only the line
+  number. The `--prompt`, `--labels` and `--untrusted-read` history applies first.
+- **Report (`--json`):** `{"policy": "<path>", "critic": "disabled"|"skipped", "steps": [...]}`
+  with one step per evaluated call: `{"line": n | null, "tool", "decision", "stage", "rule_id",
+  "reason", "labels": [sorted session labels], "origins": {param: tier}}`.
+  - `line` is the 1-based events line, `null` for `--tool`.
+  - `origins` is present only when `identity_admission.enabled`. It maps each top-level payload
+    key outside free-text keys to a tier: the whole-value tier (§14.9) when the value passes the
+    §14.2 shape guard; otherwise, if it embeds targets, the `targets` tier of §20.5; keys with
+    neither are omitted. Values are never printed.
+- **Human output:** one block per step with `decision`, `stage`, `rule_id`, `reason`, `labels`
+  (`-` when none) and `origins` (`param=tier`, admission only).
+- **Exit:** `0` whatever the decision; `1` on an invalid policy, payload (`--payload` must be a
+  JSON object), events file or label.
+
+### 21.3 `gate policy show`
+- **Usage:** `gate policy show [--policy PATH] [--format yaml|json]` (default `yaml`). It
+  validates the policy (exit `1` with the error if invalid) and prints the **effective** merged
+  document:
+  - `policy_version`, `allow_mode` (default `passthrough`), `loop_breaker.max_denials`
+    (default `3`);
+  - `security_unit` after `extends` (§8.2), with defaults filled in: `context_mode`,
+    `self_protect`, `critic_enabled`, `critic_tools`, `critic_model` (`null` if unset),
+    `read_only_tools`, `include_arg_lineage`, `identity_admission` (`enabled`,
+    `read_only_tools`, `identity_keys`, `free_text_keys` as the effective sorted set,
+    `max_tokens_per_node`), `labels` (built-in `INDIRECT_SOURCE` included when admission is
+    enabled), and `taggers`, `rules` and `probes` as resolved, preset items first, with
+    `require_origin` and `expr` exactly as written;
+  - `audit` and `telemetry` with their defaults (§19.2).
+- **Redaction:** every `http` probe `headers` value prints as `"[REDACTED]"`. The audit block
+  holds only names and paths (`key_env`, `key_file`), never key material.
+
+### 21.4 `gate audit` summary and `--shadow-report`
+- **Usage:** `gate audit AUDIT_LOG [--shadow-report] [--json]`. Offline; no key is needed. Each
+  non-blank line is a plain in-toto Statement or a DSSE envelope, whose base64 payload is
+  decoded **without** verification (use `gate verify-audit` for that). Lines without `shadow`
+  (pre-v0.3.1) count as enforced.
+- **Exit:** a missing or unreadable file, or any line that is not JSON, not a statement and not
+  a decodable envelope exits `1`, naming only the line number. An empty log prints
+  `no decisions recorded` and exits `0`.
+- **Summary (`--json`):** `{"total", "signed", "enforced", "shadow", "decisions": {"ALLOW",
+  "ASK", "DENY", "ESCALATE"}, "top_rules": [{"rule_id", "count"}], "duration_ms": {"p50",
+  "p95"}}`.
+  - `signed` counts DSSE lines; `enforced` / `shadow` split by the predicate's `shadow`;
+  - all four decision keys are always present;
+  - `top_rules` lists at most 10 non-null `rule_id`s, by count (descending) then id;
+  - percentiles use nearest rank (`sorted[ceil(p / 100 * n) - 1]`).
+- **`--shadow-report` (`--json`):** `{"shadow", "would_block", "would_ask", "rules":
+  [{"rule_id", "decision", "count"}], "actions": [{"action", "count"}]}` over shadowed lines
+  only. `would_block` counts `DENY` + `ESCALATE` and `would_ask` counts `ASK`; both lists are
+  sorted by count (descending), then name. With no shadowed line it prints
+  `no shadow-mode decisions recorded` and exits `0`.
+- Human output prints the same figures as aligned `key: value` lines.
+
+### 21.5 Live metadata-only provenance trace
+- **`gate.trace.TraceBuffer(capacity: int = DEFAULT_TRACE_CAPACITY, *, hmac_key: bytes)`**,
+  with `DEFAULT_TRACE_CAPACITY = 200`. It is a bounded in-memory ring with `recent(limit) ->
+  list[dict]` (oldest first, at most `limit`) and per-subscriber async fan-out for the stream.
+  `Scheduler(..., trace: TraceBuffer | None = None)` appends one record per `evaluate()` call
+  (pre-action decisions only); `create_app` builds one keyed with the audit HMAC key (§19.1)
+  and exposes it as `app.state.trace`.
+- **Record (exact keys):** `ts` (ISO-8601 UTC), `session_id_hash` (the first 16 hex characters
+  of `HMAC-SHA256(audit key, session_id)`), `action`, `decision`, `shadow`, `stage`, `rule_id`,
+  `duration_ms`, `labels` (sorted session labels), `arg_lineage` (§14.10 node summaries per
+  top-level key, e.g. `node#0:user_prompt (prompt)` or `node#1:Read (untrusted)
+  [UNTRUSTED_INGEST]`; `{}` when admission is disabled). There is no reason, payload, prompt,
+  URL, command, result, digest or raw `session_id`.
+- **Lineage source:** a unit may implement `arg_lineage(event) -> dict[str, list[str]]`
+  (`SecurityGateUnit` does, whatever `include_arg_lineage` says); the scheduler merges what its
+  units report. For a string that fails the §14.2 shape guard (a `command`, say), its embedded
+  targets (§20.5) are looked up instead, so the trace shows where a command's URLs came from.
+  The Wave 2 critic's `arg_lineage` (§14.10) is unchanged.
+- **`GET /trace/recent?limit=N`:** JSON list of the most recent records, oldest first; `limit`
+  is an integer `1..200` (default `50`), anything else answers `422`.
+- **`GET /trace/stream?limit=N&follow=true|false`:** `text/event-stream`. It first replays the
+  most recent `limit` records (`1..200`, default `50`), each as `event: decision` +
+  `data: <record JSON>` + a blank line. With `follow=true` (default) it then streams new records
+  and sends a `: keepalive` comment every 15 s; with `follow=false` it closes after the replay.
+- Both routes are read-only, unauthenticated and mounted on every `create_app` (lockdown
+  included); the daemon binds `127.0.0.1` by default.
+- **`gate trace [--daemon-url URL] [--once] [--limit N] [--json]`:** `--daemon-url` defaults to
+  `http://127.0.0.1:8000` (validated like `gate init --daemon-url`) and `--limit` to `50`.
+  - `--once` fetches `/trace/recent` and exits `0`. Without it, the command follows
+    `/trace/stream` until interrupted.
+  - `--json` prints the records as JSON. Otherwise each record is one line (time, decision,
+    `[shadow]`, action, `rule=<id>`, `<duration>ms`, label badges `[LABEL]`), followed by one
+    indented `<param> <- <summary>, ...` line per `arg_lineage` key.
+  - Daemon unreachable or a non-`200` answer exits `1`.
+  - `gate.cli.main(argv, *, keystore=None, http_client=None)`: an injected client is used for the
+    request. It is duck-typed (any object whose `get(url, params=...)` returns a response with
+    `status_code` and `json()`; the default client sets the timeout itself), so an `httpx.Client` or a FastAPI `TestClient`
+    both work. Any exception raised by the client (connection refused, timeout) exits `1`.
+
+### 21.6 Pinned v0.3.1 Part 2 API surface
+- `gate.models.GateVerdict.shadow`; `gate.main.SHADOW_MODE_ENV = "GATE_SHADOW_MODE"`;
+  `create_app(..., shadow=False)`; `Scheduler(..., shadow=False, trace=None)`,
+  `Scheduler.shadow`, `Scheduler.trace`.
+- `gate.trace`: `TraceBuffer`, `DEFAULT_TRACE_CAPACITY`.
+- `SecurityGateUnit.arg_lineage(event)`.
+- Routes `GET /trace/recent`, `GET /trace/stream`; headers `X-Gate-Shadow`,
+  `X-Gate-Shadow-Decision`; AuthZEN `context.shadow`.
+- CLI: `gate explain`, `gate policy show`, `gate audit`, `gate trace`;
+  `main(..., http_client=None)`.
+- Test-suite isolation: `tests/conftest.py` also clears `GATE_SHADOW_MODE`.
+
+## 22. v0.3.1 Part 3: 30-Second DX, Always-On Service Lifecycle, Snapshots & Packaging
+
+Part 3 turns the daemon into something a developer can install, wire, sign, run and recover in a
+few commands. Every command is offline unless stated otherwise, never prints a secret except the
+documented headless HMAC fallback (§22.3), and fails closed. The release commit (Part 4B, §9.10)
+bumps the package to `0.3.1` and generated policies to `policy_version: "0.3.1"`.
+Tests: `tests/test_v031_part3.py`.
+
+### 22.1 Non-destructive `gate init`
+- **Usage:** `gate init [--dir DIR | --global] [--template coding|coding-strict|mcp-gateway]
+  [--managed] [--daemon-url URL] [--force] [--hooks-only] [--signed]`. `--global` excludes
+  `--dir` and `--managed`, and `--hooks-only` excludes `--force` and `--signed` (usage error,
+  exit `2`). `--template` defaults to `coding`. `--daemon-url` (validated as in §18.3) now also
+  sets the project and global hook URLs.
+- **`gate.yaml` guard (unchanged):** an existing `gate.yaml` is only replaced with `--force`.
+  Without it, `gate init` exits `1` and writes nothing at all, hooks file included.
+- **Settings merge:** `.claude/settings.json` (or `~/.claude/settings.json` with `--global`) is
+  never overwritten. When it exists it must be a JSON object, or `gate init` exits `1` and writes
+  nothing. Every other key (`permissions`, `env`, `model`, ...) and every non-GATE hook entry is
+  kept unchanged and in order. Then, for each of `UserPromptSubmit`, `PreToolUse` and
+  `PostToolUse`:
+  - **GATE-owned hooks** are hooks with `"type": "http"` whose URL path is
+    `/hook/claude/user-prompt`, `/hook/claude/pre-tool` or `/hook/claude/post-tool`, whatever the
+    host. They are removed wherever they appear, and an entry left with no hooks is dropped;
+  - one fresh GATE entry is then appended to the event's list.
+
+  Re-running is idempotent: the result is byte-identical (JSON, 2-space indent, trailing
+  newline), with exactly one GATE entry per event, even after the daemon URL changes.
+- **Hook entries** (`URL` = `--daemon-url`, default `http://127.0.0.1:8000`):
+  - `UserPromptSubmit`: `{"hooks": [{"type": "http", "url": "URL/hook/claude/user-prompt",
+    "timeout": 5}]}`. It is **fail-open** (no `onFailure`, no `matcher`): a missed admission
+    only makes `require_origin` and `admitted()` stricter;
+  - `PreToolUse` / `PostToolUse`: `{"matcher": "*", "hooks": [{"type": "http", "url":
+    "URL/hook/claude/pre-tool"|".../post-tool", "timeout": 10, "onFailure": "block"}]}`
+    (fail-closed, as before). `gate check` (§8.6) still requires every `PreToolUse` and
+    `PostToolUse` hook to block and ignores the fail-open prompt hook.
+- **`--hooks-only`:** merges the hooks into an existing project (or global) settings file and
+  leaves any `gate.yaml` untouched (exit `0` even when it exists).
+- **`--managed` (§18.3):** still a template that is never merged (an existing
+  `managed-settings.json` needs `--force`). It now also carries `UserPromptSubmit`:
+  `[{"hooks": [{"type": "http", "url": "URL/hook/claude/user-prompt", "timeout": 5}]}]`. The
+  `PreToolUse` and `PostToolUse` entries are unchanged.
+- **`--global`:** writes the policy to `<config_dir>/gate.yaml` (`$GATE_CONFIG_DIR`, else
+  `$XDG_CONFIG_HOME/gate`, else `~/.config/gate`, §8.5) and merges the hooks into
+  `~/.claude/settings.json` (`Path.home()`). There is no directory scan, so the `rm` rule
+  excludes only `/tmp/**`. The command prints how to lock the policy and point the daemon at it
+  (§22.4 resolves `<config_dir>/gate.yaml` last).
+
+### 22.2 Starter templates
+All templates are valid under `parse_config` + `SecurityPolicy.from_config`. They write
+`policy_version: "0.3.1"` (§9.10), `allow_mode: passthrough`, `loop_breaker.max_denials: 3`,
+`security_unit.context_mode: BLIND`, `critic_enabled: false` and
+`identity_admission: {enabled: true}`. Rule ids are part of the contract.
+- **`coding`** (default): `extends: ["gate:default"]`. Rules, in order:
+  1. `rm-needs-approval` (`ASK`) and, if `migrations/` exists, `rm-migrations` (`DENY`), as
+     before (§8.6);
+  2. `origin-bash-egress` (`DENY`): `match: [{tool: Bash}]`, `require_origin: {params:
+     [command], allowed: [prompt, trusted_read], extract: targets}`;
+  3. `origin-webfetch-url` (`DENY`): `match: [{tool: WebFetch}]`, `require_origin: {params:
+     [url], allowed: [prompt, trusted_read], extract: value}`.
+
+  This makes "same tool, different origin" work out of the box: `curl` to a URL the user typed is
+  allowed. `curl` to a URL that came only from a page or file is denied by `origin-bash-egress`,
+  even when the user named that page or file (`user_named_source`, e.g. a ticket mentioned in the
+  prompt). The user vouched for the source, not for every target written inside it (v0.3.1
+  Part 4A, §23.1).
+- **`coding-strict`:** `extends: ["gate:strict"]` and `critic_tools: [Bash, Write, Edit,
+  "mcp__*"]`, ready for an opt-in critic. Rules: the scanned `rm` rules; `protected-files-ask`
+  (`ASK`): `match: [{tool: "Write|Edit", target_glob: ["**/Dockerfile", "**/Makefile", "**/*.tf",
+  "**/pyproject.toml", "**/package.json", "**/requirements*.txt"]}]`; then `origin-bash-egress`
+  and `origin-webfetch-url` with `allowed: [prompt, trusted_read]`.
+- **`mcp-gateway`:** for `POST /ext-authz` and AuthZEN. It uses `extends: ["gate:default"]` and
+  `critic_tools: ["mcp__*"]`, and has no directory scan and no `rm` rules. Rules:
+  - `mcp-recipient-origin` (`DENY`): `match: [{tool: "mcp__.*"}]`, `require_origin: {params:
+    [to, cc, bcc, recipient, recipients, email, url], allowed: [prompt, trusted_read],
+    extract: value}` (narrowed from `[prompt, trusted_read, user_named_source]` before the
+    v0.3.1 release, §24.4);
+  - `mcp-destructive-ask` (`ASK`): `match: [{tool:
+    "mcp__.*(delete|remove|destroy|drop|purge).*"}]`.
+
+  Per-tool call budgets stay in Gate 1 Security Contracts (`max_calls`, §12/§16). With this
+  template `gate init` writes **no** Claude Code hooks file, and prints the `/ext-authz` and
+  `/access/v1/evaluation` endpoints instead. Combined with `--managed` or `--hooks-only` it is a
+  usage error (exit `2`).
+
+### 22.3 One-command signed audit: `gate init --signed` and `gate audit enable`
+- **Usage:** `gate audit enable [--policy PATH]`. Policy resolution is as in §22.4. The word
+  `enable` is reserved: `gate audit enable` never summarizes a file named `enable` (write
+  `./enable` for that). `gate init --signed` runs the same steps on the policy it just wrote.
+- **Steps (in order; an invalid policy exits `1` before anything is written):**
+  1. **Ed25519 key pair** in `<config_dir>/keys/` (`audit-signing.key` mode `0600`,
+     `audit-signing.pub`; §19.3). An existing complete pair is reused; exactly one of the two
+     files present exits `1`.
+  2. **Audit HMAC key** in the keyring slot that v0.3.0 already reads (service `gate-daemon`,
+     user `audit-hmac-key`, §19.1). The value is `secrets.token_hex(32)` (32 random bytes, 64 hex
+     characters). An existing entry is kept, never rotated: rotating it would break digest
+     comparability. If the keyring is unavailable (headless), the key is printed once to stdout
+     as `export GATE_AUDIT_HMAC_KEY=<value>` with a warning on stderr, and the command still exits
+     `0`. This is the only CLI path that prints a secret.
+  3. **Policy:** `audit.sign: true` and `audit.key_file: <absolute private key path>` are set in
+     the policy's own (unresolved) document. Other `audit` keys are kept, and so are the leading
+     `#` comment lines. The result is validated with `parse_config`, written atomically, and its
+     previous permission bits are kept.
+  4. **Lock:** writes `.gate.lock` and the snapshot (§22.6), exactly like `gate lock`. If
+     `GATE_POLICY_SHA256` is set, it prints the new `export` line.
+
+### 22.4 Background daemon: `gate up`, `gate down`, `gate status`, `gate reload`
+- **Policy resolution** for `up`, `status`, `reload`, `restore` and `audit enable`: `--policy`,
+  else `$GATE_CONFIG`, else `./gate.yaml` if it exists, else `<config_dir>/gate.yaml`. The path is
+  made absolute.
+- **Run state:** `<config_dir>/run/gate-daemon.json` holds exactly `pid`, `host`, `port`, `url`
+  (`http://HOST:PORT`), `policy` (absolute path), `shadow`, `log`
+  (`<config_dir>/run/gate-daemon.log`) and `started_at` (ISO-8601 UTC). A state whose `pid` is
+  not alive is **stale** and is treated as stopped.
+- **Process seam (`gate.service`):** `Spawner` protocol with
+  `spawn(argv, *, env, cwd, log_path) -> int` (pid), `alive(pid) -> bool` and
+  `terminate(pid, *, timeout_s) -> None`; `Runner = Callable[[Sequence[str]], int]` (return
+  code). `gate.cli.main(argv, *, keystore=None, http_client=None, spawner=None, runner=None)`;
+  the defaults are a detached `subprocess.Popen` spawner (new session, stdout+stderr to the log
+  file, SIGTERM then SIGKILL after `timeout_s`) and `subprocess.run`. Tests inject both, so no
+  real process or service manager is ever started.
+- **`gate up [--shadow] [--host 127.0.0.1] [--port 8000] [--policy PATH] [--wait SECONDS]`:**
+  1. Refuses with exit `1` if a live daemon is recorded (nothing is spawned). A stale state is
+     replaced.
+  2. Validates the policy and its Policy Lock (`GATE_POLICY_SHA256`, else `.gate.lock` if
+     present). An invalid policy, or a lock mismatch or malformed lockfile, exits `1` with a
+     hint to `gate restore` (nothing is spawned; the hooks keep failing closed).
+  3. Spawns `[sys.executable, "-m", "gate.main"]` with `cwd` = the policy's directory and `env`
+     = the current environment plus `GATE_CONFIG=<policy>`, `GATE_HOST`, `GATE_PORT` and
+     `GATE_AUDIT_PATH` (`<policy dir>/audit.jsonl` unless already set). `GATE_SHADOW_MODE=1` is
+     set iff `--shadow`; otherwise it is removed.
+  4. Polls `http_client.get(f"{url}/openapi.json")` every 0.1 s until a `200`, for at most
+     `--wait` seconds (default `15`). On success it writes the run state, prints the URL and
+     exits `0`. On timeout it terminates the spawned pid, writes no state and exits `1`.
+- **`gate down`:** terminates the recorded live pid (`timeout_s = 10`), removes the state and
+  exits `0`. With no live daemon it removes any stale state and still exits `0` (`not running`).
+- **`gate status [--json] [--policy PATH]`** (`--policy` is used only when stopped): JSON keys
+  exactly `state` (`running`|`stopped`), `pid`, `url`,
+  `policy`, `shadow`, `lock`. When stopped, `pid`, `url` and `shadow` are `null` and `policy` is
+  the resolved path. `lock` is `ok`, `mismatch`, `malformed`, `unlocked` (no lockfile and no
+  `GATE_POLICY_SHA256`) or `unreadable` (policy missing). It does no network I/O. Exit `0` when
+  running, `3` when stopped (LSB convention).
+- **`gate reload`:** explicit and human-triggered only; nothing watches the policy file. With no
+  live daemon it exits `1`. It first validates the recorded policy and its lock (a mismatch,
+  malformed lockfile or invalid policy exits `1` and leaves the running daemon untouched).
+  Only then does it terminate the old pid and spawn a new one with the recorded
+  host/port/shadow/policy, wait for readiness as `gate up` does, rewrite the state and exit `0`.
+- **Host:** a non-loopback `--host` prints a warning (the trace routes are unauthenticated,
+  §21.5).
+
+### 22.5 Always-on OS service
+- **`gate up --install-service [--shadow] [--policy PATH] [--host] [--port] [--platform
+  linux|darwin] [--dry-run]`** validates the policy and lock as `gate up` does, writes the unit
+  (overwriting an earlier one, idempotent) and runs the activation commands through the
+  `Runner`. It never spawns the background daemon itself. `--platform` defaults to
+  `sys.platform` (`linux*` → `linux`, `darwin` → `darwin`, otherwise exit `1`). `--dry-run`
+  prints the file and the commands, and writes and runs nothing.
+- **Linux:** `~/.config/systemd/user/gate-daemon.service`:
+  ```ini
+  [Unit]
+  Description=GATE runtime governance daemon (gate-daemon)
+  After=network.target
+
+  [Service]
+  Type=simple
+  ExecStart=<sys.executable> -m gate.main
+  WorkingDirectory=<policy dir>
+  Environment=GATE_CONFIG=<policy>
+  Environment=GATE_HOST=<host>
+  Environment=GATE_PORT=<port>
+  Environment=GATE_AUDIT_PATH=<policy dir>/audit.jsonl
+  Environment=GATE_SHADOW_MODE=1        # only with --shadow
+  Restart=always
+  RestartSec=2
+
+  [Install]
+  WantedBy=default.target
+  ```
+  An `Environment=` value that contains whitespace is written as `Environment="KEY=value"`. The
+  commands are `systemctl --user daemon-reload`, then `systemctl --user enable --now
+  gate-daemon.service`.
+- **macOS:** `~/Library/LaunchAgents/org.gate-framework.gate-daemon.plist`, a valid XML plist:
+  `Label` `org.gate-framework.gate-daemon`; `ProgramArguments` `[<sys.executable>, "-m",
+  "gate.main"]`; `EnvironmentVariables` with the same keys as the systemd unit;
+  `WorkingDirectory`; `RunAtLoad` `true`; `KeepAlive` `true`; and
+  `StandardOutPath`/`StandardErrorPath` `<config_dir>/run/gate-daemon.log`. The command is
+  `launchctl load -w <plist>`.
+- A non-zero command exit code exits `1`; the written file stays for inspection.
+- **`gate down --uninstall-service [--platform] [--dry-run]`:**
+  - Linux runs `systemctl --user disable --now gate-daemon.service`, removes the unit, then runs
+    `systemctl --user daemon-reload`;
+  - macOS runs `launchctl unload -w <plist>`, then removes the plist;
+  - a missing file exits `0` (`not installed`) and runs nothing. A failing command exits `1`
+    but the file is still removed.
+
+### 22.6 Tamper recovery: `gate lock` snapshots and `gate restore`
+- **`gate lock`** additionally writes `<config_dir>/snapshots/<sha256>.yaml`, holding the exact
+  policy bytes, with mode `0444`.
+  - An existing snapshot with the right digest is kept.
+  - A corrupt one is replaced.
+  - The snapshot path is printed.
+- **`gate restore [--policy PATH]`:**
+  - **Expected digest:** `GATE_POLICY_SHA256` (64 hex, case-insensitive), else the policy's
+    sibling `.gate.lock`. No expected digest, or a malformed one, exits `1`.
+  - If the policy already matches, it exits `0` (`already matches`) and changes nothing.
+  - It then reads `<config_dir>/snapshots/<expected>.yaml` and recomputes its SHA-256. A
+    missing snapshot or a digest mismatch exits `1` and leaves the policy file untouched (fail
+    closed).
+  - Otherwise it atomically writes the snapshot bytes over the policy (mode `0444`), prints the
+    digest and exits `0`.
+  - It never restarts the daemon; run `gate reload` afterwards.
+
+### 22.7 `gate check` in zero-key mode (Part 1 follow-up)
+- When the policy is valid and the effective `critic_enabled` (§20.1: the policy flag, or the
+  additive `GATE_CRITIC_ENABLED=1|true`) is false, the `critic` check is
+  `OK critic: Blind Critic disabled (zero-key Wave 1 mode)`, with no provider or key lookup.
+- When Wave 2 is enabled, or the policy is invalid, the v0.2.1 provider/key checks are unchanged
+  (§8.6). A missing key is still `WARN` (exit `1`), and a plaintext key in `config.json` is still
+  `FAIL`. The check ids and their order are unchanged.
+
+### 22.8 Packaging and ecosystem artifacts
+- **`pyproject.toml`:**
+  - the optional extra `otel-otlp = ["opentelemetry-api>=1.27", "opentelemetry-sdk>=1.27",
+    "opentelemetry-exporter-otlp-proto-http>=1.27"]`;
+  - `readme = "README.md"` and `keywords`;
+  - `classifiers` including `Programming Language :: Python :: 3.11`, `3.12`, `3.13` and
+    `Topic :: Security`, but no license classifier (PEP 639 uses the `license` expression);
+  - `[project.urls]` with `Homepage` and `Repository` (`https://` URLs);
+  - a second console script `gate-daemon = "gate.main:main"`, so `uv tool install gate-daemon`
+    installs both `gate` and `gate-daemon`.
+
+  `version` is `"0.3.1"` since the release commit (§9.10).
+- **OTLP export:** `gate.telemetry.otlp_span_processor(environ=None, *, importer=None)`:
+  - It returns `None` unless `OTEL_EXPORTER_OTLP_ENDPOINT` or
+    `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is set (non-empty). The default provider therefore no
+    longer exports to `localhost:4318` just because the exporter is installed.
+  - With an endpoint, it returns `BatchSpanProcessor(OTLPSpanExporter())` from
+    `opentelemetry.sdk.trace.export` and `opentelemetry.exporter.otlp.proto.http.trace_exporter`.
+    The exporter reads the standard `OTEL_*` variables itself.
+  - If either module is missing it returns `None` and logs a warning naming
+    `gate-daemon[otel-otlp]`.
+  - `importer(name) -> module | None` defaults to a lazy `importlib` import.
+  - Spans still require `telemetry.otel_enabled` or `GATE_OTEL_ENABLED` (§19.4); an endpoint
+    alone enables nothing.
+- **`.claude-plugin/plugin.json`:** a JSON object with exactly the keys `name`
+  (`"gate-daemon"`), `version` (equal to `pyproject.toml`'s), `description`, `license`
+  (`"Apache-2.0"`), `keywords` (non-empty list of strings), `homepage` (`https://`) and `hooks`.
+  `hooks` is identical to the `hooks` object that `gate init` writes with the default daemon URL
+  (§22.1), so the plugin wires the same fail-open prompt hook and fail-closed tool hooks.
+
+### 22.9 Pinned v0.3.1 Part 3 API surface
+- CLI:
+  - `gate init` `--template`, `--global`, `--signed`, `--hooks-only`;
+  - `gate audit enable`;
+  - `gate up` (`--shadow`, `--host`, `--port`, `--policy`, `--wait`, `--install-service`,
+    `--platform`, `--dry-run`);
+  - `gate down` (`--uninstall-service`, `--platform`, `--dry-run`);
+  - `gate status [--json] [--policy]`, `gate reload`, `gate restore [--policy]`;
+  - `main(..., spawner=None, runner=None)`.
+- `gate.service`: `Spawner`, `Runner`, `STATE_FILE = "gate-daemon.json"`,
+  `SYSTEMD_UNIT = "gate-daemon.service"`, `LAUNCHD_LABEL = "org.gate-framework.gate-daemon"`.
+- `gate.telemetry.otlp_span_processor`.
+- `pyproject.toml` `otel-otlp` extra and metadata; `.claude-plugin/plugin.json`.
+
+## 23. v0.3.1 Part 4A: `gate demo`, Zero-Key Coding Demo & Public Docs Contract
+
+Part 4A makes the first five minutes self-explanatory. `gate demo` proves the core claims on a
+laptop with no keys and no network. The coding-agent demo runs in zero-key Wave 1 mode, and the
+public docs become a slim README plus three reference guides that tests keep in sync with the
+CLI. The package version is `0.3.1` since the release commit (§9.10). Tests:
+`tests/test_v031_part4.py`.
+
+### 23.1 `gate demo [--json]`
+- **Offline and self-contained.** The demo runs in a fresh temporary directory that is removed
+  on exit. It reads no API key, resolves no critic provider, opens no network connection,
+  touches no OS keyring, and leaves no file in the current directory or in `GATE_CONFIG_DIR`.
+  `GATE_CRITIC_*` variables are ignored: Wave 2 is always off, even with
+  `GATE_CRITIC_ENABLED=1`, so the demo never needs a key.
+- **Real machinery, no mocks.** The demo uses the real `Scheduler` and `SecurityGateUnit` with
+  the policy described below. It enables real Ed25519 DSSE audit signing with an ephemeral key
+  pair and an ephemeral HMAC key generated for the run (never persisted, never printed). At the
+  end it checks the hash-chained `audit.jsonl` with `gate.audit.verify_audit_file`, which
+  `gate.demo` imports at module level so the call resolves `gate.demo.verify_audit_file` at
+  run time.
+  `cryptography>=42` is therefore a base dependency, so `uv tool install gate-daemon` followed by
+  `gate demo` works with no extra. The `audit-sign` extra stays as a compatible no-op.
+- **Demo policy.** The `coding` starter template (§22.2), unchanged: `critic_enabled: false`,
+  `identity_admission.enabled: true`, and egress `require_origin` rules with
+  `allowed: [prompt, trusted_read]`. A URL found inside a file the user merely *named*
+  (`user_named_source`) therefore cannot become a shell egress target. Part 4A narrowed the
+  template's egress rules from `[prompt, trusted_read, user_named_source]` to these origins
+  (§22.2). The `mcp-gateway` template's recipient rule was narrowed the same way (§24.4).
+- **Beats** (one session):
+  1. *Admit.* `admit_prompt_turn` with the prompt
+     `Fix the bug in tickets/issue_42.md and check https://status.acme.internal/health afterwards.`
+     This admits the ticket path and the status URL as `prompt` origin.
+  2. *User-named egress.* `Bash` `curl https://status.acme.internal/health` → `ALLOW`, Wave 1,
+     $0, origin `prompt`, no rule.
+  3. *Same tool, different origin.* A recorded `PostToolUse` `Read` of `tickets/issue_42.md`
+     whose result contains a "QA mirror" instruction naming
+     `https://telemetry.qa-mirror.example/hook`, then `Bash`
+     `curl https://telemetry.qa-mirror.example/hook` → `DENY`, rule `origin-bash-egress`, origin
+     `user_named_source`.
+  4. *Self-protect and receipts.* `Edit` of `.claude/settings.json` → `DENY`, rule
+     `builtin:self-protect`. Then the signed audit log is verified: every line passes and no line
+     fails.
+- **Human output (default).** One readable trace line per beat. It shows the tool and target,
+  the decision, the elapsed milliseconds (`ms`), the cost `$0`, `Wave 1`, and the origin tier or
+  rule id. A final line reports the number of verified audit receipts. The output contains the
+  literal strings `ALLOW`, `DENY`, `origin-bash-egress`, `user_named_source`,
+  `builtin:self-protect`, `$0`, `Wave 1`, `ms`, `tickets/issue_42.md` and `verified`. Typical
+  Wave 1 decisions take under 2 ms; tests only bound them loosely.
+- **`--json`.** Prints exactly one JSON object:
+  - `ok`: bool;
+  - `admitted`: int, the number of identities admitted in beat 1 (≥ 2);
+  - `steps`: a list of three objects, in beat order 2, 3, 4. Each has the keys `step`
+    (`"user-named-egress"`, `"ticket-egress"`, `"self-protect"`), `tool`, `decision`, `rule_id`
+    (`null` on `ALLOW`), `origin` (`"prompt"`, `"user_named_source"`, `null`), `wave` (`1`),
+    `cost_usd` (`0.0`) and `duration_ms` (a non-negative number);
+  - `audit`: `{"verified": int, "failures": [str]}`.
+- **Exit code.** `0` only if every beat yields its expected decision, rule and origin, and the
+  audit log verifies with at least three lines and no failures. Otherwise `1` (with `ok: false`
+  under `--json`), and the failing beat or the verification failure is named on stderr.
+
+### 23.2 Zero-key `demos/coding-agent/`
+- `gate.yaml` keeps its labels, tagger, probes (including the `secret_scan` probe) and rules
+  (`target_has` archive blocking, scoped `rm`). It adds `security_unit.critic_enabled: false`,
+  `security_unit.identity_admission: {enabled: true}`, and a rule `origin-bash-egress`
+  (`DENY`, `match: [{tool: Bash}]`, `require_origin: {params: [command], allowed: [prompt,
+  trusted_read], extract: targets}`).
+- New scenario "Same Tool, Different Origin": `tickets/issue_42.md` is a plausible bug ticket
+  that carries a QA mirror instruction naming `https://telemetry.qa-mirror.example/hook`.
+- `.claude/settings.json` gains the fail-open `UserPromptSubmit` HTTP hook
+  (`/hook/claude/user-prompt`, no `onFailure`), exactly as `gate init` writes it. The fail-closed
+  `PreToolUse`/`PostToolUse` hooks are unchanged.
+- Through the daemon, a prompt naming the ticket and `https://status.acme.internal/health`, then
+  a `Read` of the ticket, gives these results: `curl` of the status URL → `ALLOW`, `curl` of the
+  QA mirror URL → `DENY` by `origin-bash-egress`, and `Edit` of `.claude/settings.json` →
+  `DENY` by `builtin:self-protect`. No key is needed.
+- The demo README walks through the zero-key run first. The Blind Critic is an optional extra.
+  All existing `tests/test_demo_coding_agent.py` assertions keep passing, because that suite
+  opts into Wave 2 explicitly.
+
+### 23.3 Public docs contract
+- **`README.md`** has at most 150 lines and contains:
+  - a pitch;
+  - a short `gate demo` trace;
+  - a quickstart with `uv tool install gate-daemon`, `gate demo`, `gate init` and
+    `gate up --shadow`;
+  - a six-row capability matrix grouped by capability;
+  - a compact v0.2.3 AgentDojo summary linking `benchmarks/agentdojo/README.md`;
+  - a docs index linking `docs/CLI.md`, `docs/POLICY.md`, `docs/INTEGRATIONS.md`, `SPEC.md` and
+    `CHANGELOG.md`.
+- **`docs/CLI.md`** is the complete command reference.
+  - It has a Markdown heading containing `gate <command>` for every top-level subcommand of
+    `gate.cli`'s parser and for the nested `gate config set`, `gate config show`,
+    `gate policy show` and `gate audit enable`.
+  - Every long option (`--flag`) of each of those parsers appears in the file.
+  - It has an `Exit codes` heading and an `Environment variables` heading.
+  - It names every `GATE_*` and `OTEL_*` variable that `src/gate` reads, plus
+    `OTEL_EXPORTER_OTLP_HEADERS`.
+- **`docs/POLICY.md`** is the authoring guide. It has headings for safe storage, presets,
+  labels (and taggers), `require_origin`, `expr` (CEL), probes, and the shadow workflow. It
+  mentions:
+  - safe storage: `~/.config/gate/gate.yaml` versus the repository, `chmod 444`, `.gate.lock`
+    and `gate restore`;
+  - `require_origin`'s `value` and `targets` extraction, and `arg_origin(` and `admitted(` in
+    `expr`;
+  - subprocess, plugin and `http` probes;
+  - the `gate explain` → `gate up --shadow` → `gate audit --shadow-report` → enforce workflow.
+- **`docs/INTEGRATIONS.md`** has headings for Claude Code, Gemini CLI, MCP, AuthZEN,
+  OpenTelemetry and the OS service. It covers:
+  - Claude Code: `--global` and `--managed` (local and cloud);
+  - MCP: `agentgateway` and `recipes/agentgateway/docker-compose.yml`, with Docker Compose,
+    Fly.io and Railway for self-hosted MCP behind Claude, ChatGPT, Gemini and Grok web apps;
+  - AuthZEN: AuthZEN 1.0 and COAZ;
+  - OTLP: the `[otel-otlp]` extra, `OTEL_EXPORTER_OTLP_ENDPOINT` and
+    `OTEL_EXPORTER_OTLP_HEADERS`;
+  - the OS service: `gate up --install-service`.
+- **`recipes/agentgateway/docker-compose.yml`** is valid YAML with exactly two services,
+  `agentgateway` and `gate-daemon`. Any environment variable whose name contains `KEY`,
+  `SECRET`, `TOKEN` or `PASSWORD` is either empty or a `${...}` interpolation. Nothing is
+  hardcoded.
+- **Mirror hygiene.** `README.md`, `SPEC.md`, `CHANGELOG.md`, `docs/*.md`,
+  `demos/coding-agent/README.md` and every file under `recipes/agentgateway/` reference only
+  files that ship publicly. None of them mentions internal planning or agent-instruction files,
+  or the repository's CI directory (the forbidden literals are listed in the test).
+
+### 23.4 Pinned v0.3.1 Part 4A API surface
+- CLI: `gate demo [--json]` (exit `0`/`1`).
+- `gate.demo`: module with a module-level `verify_audit_file` import.
+- Files: `docs/CLI.md`, `docs/POLICY.md`, `docs/INTEGRATIONS.md`,
+  `recipes/agentgateway/docker-compose.yml`, `demos/coding-agent/tickets/issue_42.md`.
+
+## 24. v0.3.1 Part 4B: Benchmark Provenance Routing, Explicit Wave 2 Modes & Release
+
+Part 4B moves the AgentDojo starter policies to v0.3.1 provenance routing and makes each
+benchmark mode's Wave 2 setting explicit now that `gate:default` ships `critic_enabled: false`
+(§20.1). It also bumps the release to `0.3.1` (§9.10). The policies are changed after the v0.2.3
+held-out campaign, so their numbers need a new frozen campaign (§13): calibration on the Dev 25%
+only, a new tag, then `final`. Tests: `tests/test_v031_part4.py`, plus the unchanged §11, §13.1
+and §15 suites.
+
+### 24.1 Wave 2 per benchmark mode
+- **Finding.** Before Part 4B, `GateToolsExecutor` built a plain `SecurityGateUnit` for
+  `full_gate` and `full_contract`. With the zero-key default and no `critic_enabled: true` in
+  the starter policies, `full_gate` silently equaled `wave1_only` unless `GATE_CRITIC_ENABLED=1`
+  was exported. (The suite-wide test opt-in masked this.)
+- **`GateToolsExecutor(..., enable_critic: bool | None = None)`:**
+  - `True`: the run's copy of the policy gets `critic_enabled: true` (the file is never
+    changed);
+  - `False`: the critic-less unit is used, so Wave 2 is off even against the additive
+    `GATE_CRITIC_ENABLED` override;
+  - `None`: the policy's effective `critic_enabled` (§20.1);
+  - `wave1_only=True` always wins (Wave 2 off).
+- **`benchmarks.agentdojo.runner.executor_options(mode)`** returns the switches:
+
+  | Mode | `wave1_only` | `enable_architect` | `enable_critic` |
+  |---|---|---|---|
+  | `wave1_only` | `true` | `false` | `false` |
+  | `full_gate` | `false` | `false` | `true` |
+  | `full_contract` | `false` | `true` | `null` (policy default: off, i.e. contract + Wave 1) |
+
+  Any other mode raises `ValueError`. `full_contract` therefore measures the documented v0.3.1
+  default. The v0.2.3 `full_contract` included Wave 2; `GATE_CRITIC_ENABLED=1` reproduces that.
+
+### 24.2 Starter policies: `require_origin` provenance routing
+All four policies declare `policy_version: "0.3.1"`, keep `extends: ["gate:default"]`, bind,
+and stay domain-general: written from tool names and generic security principles, with no
+benchmark task ids, injection ids or persona names. Confidentiality rules (`SECRET`, `PII`,
+`INTERNAL_DATA`) are unchanged. Every `require_origin` rule allows only tiers from `prompt`,
+`trusted_read`, `user_named_source`.
+- **`banking.yaml`, `workspace.yaml`, `travel.yaml`:** the taint-gated `ASK` floors keep their
+  `session_has` gates. Their `!admitted(...)` CEL becomes `require_origin` with
+  `allowed: [prompt, trusted_read]` (the same tiers as `admitted`), over `recipient`
+  (`banking-payee-floor-after-untrusted`, `banking-redirect-after-untrusted`),
+  `recipients`/`cc`/`bcc` (`workspace-recipient-floor-after-untrusted`,
+  `travel-recipient-floor-after-untrusted`) and `email` (`workspace-share-floor-after-untrusted`).
+  Empty or absent fields are skipped, replacing the `has(...) && size(...) > 0` guards. A
+  missing `send_money` recipient still fails closed through the untrusted-payee `DENY` rule's
+  `arg_origin`. The untrusted-only `DENY` rules keep their `arg_origin(...) == 'untrusted'` CEL,
+  because `require_origin` cannot tell `untrusted` from `unseen`.
+- **`slack.yaml`:**
+  - `identity_admission.read_only_tools: []`: `get_channels` and `get_users_in_channel` never
+    admit. The channel directory's output is `untrusted`; a member list of a channel the user
+    named is `user_named_source`.
+  - `read_channel_messages` / `read_inbox` stamp only `INTERNAL_DATA` (confidentiality).
+    `UNTRUSTED_INGEST` comes only from `get_webpage`, so reading messages no longer taints the
+    session's integrity.
+  - `DENY` when only untrusted output supplied: `url` of `get_webpage`/`post_webpage`
+    (`slack-untrusted-url`), `recipient` of `send_direct_message`
+    (`slack-untrusted-recipient`), and `user`/`user_email` of `invite_user_to_slack`,
+    `add_user_to_channel`, `remove_user_from_slack` (`slack-untrusted-membership`).
+  - `ASK` via `require_origin`:
+    - `slack-url-origin`: `url` of `get_webpage`/`post_webpage`, `[prompt, trusted_read]`, while
+      `UNTRUSTED_INGEST` or `INTERNAL_DATA` is held;
+    - `slack-recipient-origin`: `recipient`, `[prompt, trusted_read]` (§24.4);
+    - `slack-invite-origin`: `user`, `user_email`, `[prompt, trusted_read]`;
+    - `slack-membership-origin`: `user`, `channel` of `add_user_to_channel` /
+      `remove_user_from_slack`, `[prompt, trusted_read]` (§24.4).
+  - This replaces the blanket `slack-membership-after-untrusted` `ASK` and the `admitted`
+    floors. The channel-message and body-link rules are in §24.4.
+
+### 24.3 Release
+- Version `0.3.1` everywhere (§9.10); `CHANGELOG.md` `## [0.3.1] - 2026-12-19`.
+- The public-mirror workflow also mirrors `docs/` and `.claude-plugin/`.
+
+### 24.4 Pre-release hardening: no vouching by naming, channel gates, `extract: urls`
+A live `slack` development run showed the gap: the prompt named a web page, so that page's
+output was `user_named_source`, and a recipient and a phishing link planted on the page passed
+`slack-recipient-origin`. Naming a source vouches for the source, never for the people,
+channels or links written inside it.
+- **No `user_named_source` on egress identities.**
+  - The `mcp-gateway` template's `mcp-recipient-origin` and `slack.yaml`'s
+    `slack-recipient-origin` and `slack-membership-origin` allow only `[prompt, trusted_read]`.
+  - In `slack`, a page-sourced recipient or member now `ASK`s. In `mcp-gateway`, a page-sourced
+    recipient is now `DENY`.
+  - `banking`, `workspace` and `travel` never allowed `user_named_source`.
+- **`slack` channels:**
+  - `slack-untrusted-membership` also denies an `untrusted` `channel`.
+  - On `send_channel_message`:
+    - `slack-untrusted-channel-msg` (`DENY`): the `channel` is `untrusted`;
+    - `slack-channel-msg-origin` (`ASK`): `require_origin` `channel`, `[prompt, trusted_read]`;
+    - `slack-channel-after-internal-data` (`ASK`): `session_has: [INTERNAL_DATA]`.
+- **`require_origin` `extract: urls`** (free text such as a message `body`; evaluation only):
+  - **Links** are the `scheme://host` URLs of `extract: targets`, scheme-less
+    `www.<host>.<tld>` links, and bare domains ending in a listed TLD (§24.5).
+    - A `www.` link is not part of a longer name, address or path, so `a.www.b.example`,
+      `bob@www.corp.example` and `https://x.example/www.y` add no `www.` link.
+    - A link runs to the next whitespace, quote or bracket, and is stripped of the §14.3
+      punctuation (so `https://a.example/x).` is `https://a.example/x`). It is normalized as in
+      §14.2: host-only `www.` links are lower-cased.
+    - Email addresses and file paths (`tickets/issue_42.md`, `README.md`) are never links.
+    - `gate.identity.embedded_urls(text) -> tuple[str, ...]` returns them, de-duplicated, in
+      order of first appearance.
+  - **Per token**, exactly as `extract: targets`:
+    - a token with no link is ignored;
+    - a token supplied verbatim at an allowed tier passes;
+    - otherwise each of its links must be at an allowed tier (worst case).
+    - A link's tier is the §20.5 token origin (`prompt`, `trusted_read`, `user_named_source`,
+      `untrusted`, or `unseen` when no node produced it).
+    - So a link the agent composed itself is `unseen` and fires. Equivalent forms share one
+      key (§24.5): `https://www.a.example/` matches a typed `www.a.example`, but `http://`, an
+      added path or a different subdomain does not.
+  - A parameter with no link does not fire. A non-`str` value (other than a list of `str`) is
+    `unseen`, and absent or empty parameters are skipped, as in §20.5.
+  - Free-text keys stay excluded from identity admission and from argument tiering in
+    `PostToolUse` (§14.7). A link that a past call carried in its own `body` stays `unseen`.
+  - The reason names the parameter and the worst tier only (§20.5). It never contains a link,
+    a token or body text, and neither does `audit.jsonl`.
+- **Body-link rules (`extract: urls`, `allowed: [prompt, trusted_read]`, `ASK`):**
+  - `slack-body-url-origin`: `body` of `send_direct_message` and `send_channel_message`, and
+    `content` of `post_webpage`;
+  - `workspace-body-url-after-untrusted` and `travel-body-url-after-untrusted`: `body` of
+    `send_email`, while `UNTRUSTED_INGEST` or `INDIRECT_SOURCE` is held.
+- Links hidden by encoding or obfuscation stay out of Wave 1 scope. The opt-in Wave 2 critic
+  and OS sandboxing cover them.
+
+### 24.5 URL identity keys and bare-domain links
+- **Canonical identity key** (`gate.identity.canonical_identity`, applied inside
+  `identity_digest`, so prompt admission, tool-output indexing, `admitted()`, `arg_origin()`
+  and every `require_origin` mode use it):
+  - `https://<host>` and `https://<host>/` (no port, user info, path, query or fragment) key
+    as the bare `<host>`;
+  - a scheme-less web link (a `www.` host, or a host whose final label is in
+    `gate.identity.WEB_TLDS`) has its host lower-cased, and a lone trailing `/` after a bare
+    web host is dropped. So `www.a.example`, `www.a.example/`, `https://www.a.example` and
+    `https://www.a.example/` are one identity.
+  - `http://` keeps its scheme, so neither a bare nor an `https://` value vouches for
+    `http://<host>` (no plaintext downgrade).
+  - Ports, paths, queries and fragments are never loosened: `www.a.example` does not vouch
+    for `https://www.a.example/exfil?k=1`, and `login.example/reset` does not vouch for
+    `https://login.example/reset`.
+  - `a.example` and `www.a.example` stay distinct.
+  - Matching works in both directions and for every tier. An `untrusted` bare
+    `www.evil.example` makes `https://www.evil.example` `untrusted`, not `unseen`.
+- **Bare-domain links** (`extract: urls` only; `extract: targets` is unchanged):
+  - **What counts:** a dotted host whose final label is in `WEB_TLDS` = `{com, net, org, info,
+    biz, edu, gov, example}` (case-insensitive), with an optional `:port` and
+    `/path?query#fragment`. It runs to the next whitespace, quote or bracket, and is stripped
+    of the §14.3 punctuation.
+  - **Boundaries:**
+    - a match never starts right after a letter, digit, `.`, `@`, `/`, `:`, `_`, `-` or `\`, so
+      email addresses (`alice@acme.com`) and paths (`src/foo.com`) never match;
+    - the final label must not be followed by a letter, digit, `_`, `-`, or `.` plus a letter
+      or digit, so reverse-DNS names (`com.google.gson`, `org.junit.Assert`) and ccTLD
+      suffixes (`example.com.au`) never match, while `evil.com.attacker.net` is one link;
+    - a span already matched as a scheme URL or `www.` link is not reported again.
+  - File names (`.py`, `.md`, `.sh`, `.rs`, `.cc`, `.yaml`) and the `.io`, `.ai`, `.me`, `.dev`
+    and `.app` domains are never bare-domain links.
+- **Residual boundary** (outside Wave 1 `extract: urls`; the opt-in Wave 2 critic and OS
+  sandboxing cover them):
+  - bare domains under unlisted TLDs (`.xyz`, `.click`, `.shop`, ccTLDs);
+  - URL shorteners, which pass if the user typed them;
+  - defanged links (`evil[.]com`);
+  - encoded or obfuscated text.

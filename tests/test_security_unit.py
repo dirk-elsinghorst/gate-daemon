@@ -368,8 +368,13 @@ async def test_critic_fails_closed(handler: Callable[[httpx.Request], httpx.Resp
 @pytest.mark.parametrize("action", ["Bash", "Write", "Edit", "mcp__github__create_issue"])
 @pytest.mark.asyncio
 async def test_critic_contacts_backend_for_high_risk_tools(action: str) -> None:
-    """Send high-risk tools (``Bash``, ``Write``, ``Edit``, ``mcp__*``) to the critic."""
+    """Send high-risk tools (``Bash``, ``Write``, ``Edit``, ``mcp__*``) to the critic.
+
+    v0.3.1 (``SPEC.md`` §20.2): ``mcp__*`` meets the critic in a clean session only when the
+    policy's ``critic_tools`` lists it, so the fixture now lists it explicitly.
+    """
     unit, transport = _unit(_status(500))
+    unit.bind(SESSION, {**security_config(), "critic_tools": ["Bash", "Write", "Edit", "mcp__*"]})
 
     verdict = await unit.check_critic(make_event(action, {"input": "x"}))
 

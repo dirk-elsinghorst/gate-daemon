@@ -5,6 +5,59 @@ All notable changes to `gate-daemon` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-19
+
+### Added
+
+- **Zero-key Wave 1 default:** `security_unit.critic_enabled` (default `false` in `gate:default`). The Blind Critic is opt-in through the policy or the additive `GATE_CRITIC_ENABLED=1`; `security_unit.critic_tools` routes calls when Wave 2 is on.
+- **Live prompt admission:** a fail-open Claude Code `UserPromptSubmit` hook (`/hook/claude/user-prompt`) admits each turn's prompt values.
+- **Declarative parameter-origin rules:** `require_origin: {params, allowed, extract: value | targets | urls}` over the `prompt`, `trusted_read`, `user_named_source` tiers. `extract: urls` checks the web links (scheme URLs, `www.` links, and bare domains ending in `.com`, `.net`, `.org`, `.info`, `.biz`, `.edu`, `.gov` or `.example`) inside free text such as a message `body`, at evaluation time only. Other TLDs, defanged links and obfuscated text are not covered.
+- **Explain → Shadow → Enforce:**
+  - `gate explain` (offline dry run) and `gate policy show`;
+  - operator-only shadow mode (`--shadow` / `GATE_SHADOW_MODE`; never in `gate.yaml`);
+  - `gate audit` summaries with `--shadow-report`.
+- **Live metadata-only provenance trace** (`/trace/recent`, `/trace/stream`, `gate trace`).
+- **Service lifecycle:**
+  - `gate up` / `down` / `status` / `reload`;
+  - `gate up --install-service` (systemd user unit or launchd agent);
+  - `gate lock` snapshots and `gate restore`.
+- **Onboarding:**
+  - non-destructive `gate init` that merges `.claude/settings.json`;
+  - `--template coding | coding-strict | mcp-gateway`, `--hooks-only` and `--signed`;
+  - `gate audit enable` for one-command signed audit.
+- **`gate demo [--json]`:** an offline, zero-key demonstration with real signed and verified audit.
+- **Packaging:**
+  - a `gate-daemon` console script next to `gate`;
+  - the `otel-otlp` extra (OTLP span export via `OTEL_EXPORTER_OTLP_*`);
+  - a Claude Code plugin manifest (`.claude-plugin/plugin.json`);
+  - project URLs and classifiers.
+- **Docs:** `docs/CLI.md`, `docs/POLICY.md`, `docs/INTEGRATIONS.md`, and the `recipes/agentgateway/docker-compose.yml` stack.
+
+### Changed
+
+- `gate init` writes `policy_version: "0.3.1"`.
+- **Gate 1:** `security_unit.read_only_tools` are exempt from a contract's `allowed_tools`.
+- `cryptography>=42` is a base dependency (it was in the `audit-sign` extra).
+- **Coding demo:**
+  - `demos/coding-agent/` runs zero-key;
+  - the `coding` template allows `Bash` egress only to targets of `prompt` or `trusted_read` origin.
+- **AgentDojo benchmark:**
+  - all four starter policies declare `policy_version: "0.3.1"` and route egress by parameter origin (`require_origin`);
+  - `slack` checks each URL, direct-message recipient, channel, membership change and body link instead of tainting the whole session after a channel read, and its directory lookups never admit identities;
+  - `workspace` and `travel` ask before emailing a link the user never named after reading outside content;
+  - `full_gate` explicitly enables the Blind Critic, `wave1_only` disables it, and `full_contract` follows the policy default (contract + Wave 1 unless enabled);
+  - the v0.2.3 results do not cover these policies.
+
+### Security
+
+- **Environment can only add protection:** `GATE_CRITIC_ENABLED=0` never disables a policy's `critic_enabled: true`. A `shadow` key in `gate.yaml` is rejected, so a policy edit cannot downgrade enforcement.
+- **Fail-closed policy recovery:** `gate restore` writes only a snapshot whose SHA-256 matches the expected lock digest.
+- **Service units and run state hold no secrets.** The only CLI path that prints a secret is the documented headless `export GATE_AUDIT_HMAC_KEY=…` line of `gate audit enable`.
+- **URL identity keys:** `https://<host>[/]` and a bare `<host>[/]` are the same identity, so a typed `www.a.example` vouches for `https://www.a.example/`. `http://`, added paths or queries and other subdomains never match (no downgrade, no path loosening).
+- **No vouching by naming:** a recipient, member or link found in a page or file the user named (`user_named_source`) no longer passes the `mcp-gateway` template's `mcp-recipient-origin` or the `slack` benchmark policy. Naming a source vouches for the source, not for what is written inside it.
+- **Metadata only:** the trace, `gate explain`, `gate policy show` and audit summaries never carry raw prompts, payload values, probe header secrets or raw session ids. Session ids are HMAC-keyed.
+- **Shadow mode logs the true decision:** the audit, telemetry and trace record the true verdict, with a `shadow` flag.
+
 ## [0.3.0] - 2026-12-15
 
 ### Added

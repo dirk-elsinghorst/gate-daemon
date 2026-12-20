@@ -4,13 +4,21 @@ Subcommands:
 
 - ``gate config set`` / ``gate config show``: Blind Critic provider settings. Only
   non-secret metadata goes to ``config.json``; API keys go to the OS keyring.
-- ``gate init``: starter ``gate.yaml`` (extends ``gate:default``) plus fail-closed
-  Claude Code hooks; ``--managed`` writes an enterprise ``managed-settings.json`` instead of
-  project hooks (``SPEC.md`` §18.3).
-- ``gate lock``: write ``.gate.lock`` and print OS hardening instructions.
+- ``gate init``: starter ``gate.yaml`` from a template plus a non-destructive merge of GATE's
+  Claude Code hooks; ``--managed``, ``--global``, ``--hooks-only`` and ``--signed``
+  (``SPEC.md`` §18.3, §22.1-§22.3, see ``gate.cli_init``).
+- ``gate lock``: write ``.gate.lock`` and a read-only snapshot, and print OS hardening
+  instructions; ``gate restore`` puts a verified snapshot back (``SPEC.md`` §22.6).
+- ``gate up`` / ``down`` / ``status`` / ``reload``: background daemon and OS service
+  lifecycle (``SPEC.md`` §22.4-§22.5, see ``gate.cli_service``).
+- ``gate audit enable``: one-command signed audit (``SPEC.md`` §22.3).
 - ``gate check``: read-only security audit of a project.
 - ``gate audit-keygen``: Ed25519 key pair for signed audit logs (``SPEC.md`` §19.3).
 - ``gate verify-audit``: verify every DSSE-signed line of an ``audit.jsonl``.
+- ``gate demo``: offline, zero-key walk through Wave 1 with verified signed receipts
+  (``SPEC.md`` §23.1, see ``gate.demo``).
+- ``gate explain``, ``gate policy show``, ``gate audit`` and ``gate trace``: operator tools
+  for the explain -> shadow -> enforce path (``SPEC.md`` §21, see ``gate.cli_ops``).
 
 API keys are never written to disk by this module and never printed.
 """
@@ -22,7 +30,6 @@ import getpass
 import json
 import os
 import sys
-import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,26 +38,27 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from gate import audit, credentials, providers
+from gate import audit, cli_init, cli_ops, cli_service, credentials, providers
 from gate.credentials import KeyringUnavailableError, KeyStore
+from gate.fsutil import atomic_write
 from gate.main import (
     LOCKFILE_NAME,
     POLICY_DIGEST_ENV,
-    lockfile_payload,
     parse_config,
     policy_digest,
     read_lockfile_digest,
 )
+from gate.policy_files import lock_policy
+from gate.templates import DEFAULT_TEMPLATE, TEMPLATES
 from gate.units.policy import SecurityPolicy
+from gate.units.security import _critic_enabled
 
 Status = Literal["OK", "WARN", "FAIL"]
 
 EXIT_OK: Final = 0
 EXIT_ERROR: Final = 1
 LOOPBACK_HOSTS: Final = frozenset({"localhost", "127.0.0.1", "::1"})
-BUILD_DIRS: Final = ("build", "dist", "node_modules", "out", "target")
 DAEMON_URL: Final = "http://127.0.0.1:8000"
-POLICY_VERSION: Final = "0.3.0"
 NO_KEYRING_HELP: Final = (
     "no usable OS keyring backend is available, so the API key was not stored "
     "(nothing was written). Export GATE_CRITIC_API_KEY in the daemon's environment instead."
@@ -74,20 +82,6 @@ def _keystore_or_none(injected: KeyStore | None) -> KeyStore | None:
         return _keystore(injected)
     except KeyringUnavailableError:
         return None
-
-
-def _atomic_write(path: Path, text: str, mode: int = 0o644) -> None:
-    """Write ``text`` to ``path`` atomically (replacing read-only targets too)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        os.chmod(tmp, mode)
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
 
 
 def _api_url(value: str) -> str:
@@ -149,7 +143,7 @@ def _cmd_config_set(args: argparse.Namespace, keystore: KeyStore | None) -> int:
     directory = providers.config_dir(os.environ)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = directory / providers.CONFIG_FILE
-    _atomic_write(path, json.dumps(data, indent=2, sort_keys=True) + "\n", mode=0o600)
+    atomic_write(path, json.dumps(data, indent=2, sort_keys=True) + "\n", mode=0o600)
 
     print(f"Saved critic provider '{provider}' to {path} (no secrets in this file).")
     if key is not None:
@@ -188,45 +182,6 @@ def _cmd_config_show(args: argparse.Namespace, keystore: KeyStore | None) -> int
 # --------------------------------------------------------------------------- init
 
 
-def _starter_policy(directory: Path) -> dict[str, Any]:
-    excludes = [f"{name}/**" for name in BUILD_DIRS if (directory / name).is_dir()]
-    rules: list[dict[str, Any]] = [
-        {
-            "id": "rm-needs-approval",
-            "decision": "ASK",
-            "exclude_target_glob": [*excludes, "/tmp/**"],
-            "match": [{"tool": "Bash", "cmd_regex": r"\brm\b"}],
-        }
-    ]
-    if (directory / "migrations").is_dir():
-        rules.append(
-            {
-                "id": "rm-migrations",
-                "decision": "DENY",
-                "reason": "Migrations are append-only.",
-                "match": [
-                    {"tool": "Bash", "cmd_regex": r"\brm\b", "target_glob": ["migrations/**"]}
-                ],
-            }
-        )
-    return {
-        "policy_version": POLICY_VERSION,
-        "allow_mode": "passthrough",
-        "extends": ["gate:default"],
-        "loop_breaker": {"max_denials": 3},
-        "security_unit": {"context_mode": "BLIND", "labels": {}, "taggers": [], "rules": rules},
-    }
-
-
-def _hook(path: str) -> dict[str, Any]:
-    return {
-        "matcher": "*",
-        "hooks": [
-            {"type": "http", "url": f"{DAEMON_URL}{path}", "timeout": 10, "onFailure": "block"}
-        ],
-    }
-
-
 def _daemon_url(value: str) -> str:
     """Validate ``--daemon-url``: ``http(s)://host[:port]`` with no path, query or fragment."""
     try:
@@ -242,71 +197,6 @@ def _daemon_url(value: str) -> str:
     return f"{parts.scheme}://{parts.netloc}"
 
 
-def _managed_hook(url: str, timeout: int) -> dict[str, Any]:
-    return {
-        "matcher": "*",
-        "hooks": [{"type": "http", "url": url, "timeout": timeout, "onFailure": "block"}],
-    }
-
-
-def _managed_settings(daemon_url: str) -> dict[str, Any]:
-    base = f"{daemon_url}/hook/claude"
-    return {
-        "allowManagedHooksOnly": True,
-        "allowedHttpHookUrls": [f"{base}/*"],
-        "env": {"CLAUDE_CODE_DISABLE_FILE_MENTIONS": "1"},
-        "hooks": {
-            "PreToolUse": [_managed_hook(f"{base}/pre-tool", 10)],
-            "PostToolUse": [_managed_hook(f"{base}/post-tool", 5)],
-        },
-    }
-
-
-def _starter_hooks() -> dict[str, Any]:
-    return {
-        "hooks": {
-            "PreToolUse": [_hook("/hook/claude/pre-tool")],
-            "PostToolUse": [_hook("/hook/claude/post-tool")],
-        }
-    }
-
-
-def _cmd_init(args: argparse.Namespace, keystore: KeyStore | None) -> int:
-    directory = Path(args.dir) if args.dir else Path.cwd()
-    if not directory.is_dir():
-        _err(f"{directory} is not a directory")
-        return EXIT_ERROR
-    policy_path = directory / "gate.yaml"
-    hooks_path = directory / (
-        "managed-settings.json" if args.managed else str(Path(".claude") / "settings.json")
-    )
-    existing = [p for p in (policy_path, hooks_path) if p.exists()]
-    if existing and not args.force:
-        names = ", ".join(str(p) for p in existing)
-        _err(f"refusing to overwrite {names} (use --force); nothing was written")
-        return EXIT_ERROR
-
-    header = (
-        "# gate-daemon policy generated by `gate init` (see SPEC.md §8).\n"
-        "# Local rules add to gate:default; they can never weaken it.\n"
-    )
-    policy_text = header + yaml.safe_dump(
-        _starter_policy(directory), sort_keys=False, default_flow_style=False
-    )
-    parse_config(policy_text.encode("utf-8"), str(policy_path))  # never emit an invalid policy
-    _atomic_write(policy_path, policy_text)
-    hooks = _managed_settings(args.daemon_url) if args.managed else _starter_hooks()
-    _atomic_write(hooks_path, json.dumps(hooks, indent=2) + "\n")
-    print(f"Wrote {policy_path} and {hooks_path} (hooks fail closed: onFailure=block).")
-    if args.managed:
-        print(
-            "Deploy managed-settings.json to the OS-wide Claude Code managed-settings location "
-            "(it allows only managed hooks, pinned to the daemon URL)."
-        )
-    print("Next: review gate.yaml, then run `gate lock` and `gate check`.")
-    return EXIT_OK
-
-
 # --------------------------------------------------------------------------- lock
 
 
@@ -319,12 +209,12 @@ def _cmd_lock(args: argparse.Namespace, keystore: KeyStore | None) -> int:
         return EXIT_ERROR
     lockfile = policy_path.parent / LOCKFILE_NAME
     try:
-        _atomic_write(lockfile, lockfile_payload(raw, policy_path.name))
+        digest, lockfile, snapshot = lock_policy(policy_path, raw)
     except OSError as exc:
-        _err(f"could not write {lockfile} ({type(exc).__name__})")
+        _err(f"could not write {lockfile} or its snapshot ({type(exc).__name__})")
         return EXIT_ERROR
-    digest = policy_digest(raw)
     print(f"Wrote {lockfile} (sha256 {digest}).")
+    print(f"Snapshot (read-only, for `gate restore`): {snapshot}")
     print("Harden the policy at the OS level:")
     print(f"  chmod 444 {policy_path} {lockfile}")
     print(f"  export {POLICY_DIGEST_ENV}={digest}   # takes precedence over {LOCKFILE_NAME}")
@@ -399,7 +289,9 @@ def _check_writable(paths: Sequence[Path]) -> _Result:
     return _Result("OK", "policy and lockfile are read-only")
 
 
-def _check_critic(keystore: KeyStore | None) -> _Result:
+def _check_critic(keystore: KeyStore | None, policy: SecurityPolicy | None) -> _Result:
+    if policy is not None and not _critic_enabled(policy):
+        return _Result("OK", "Blind Critic disabled (zero-key Wave 1 mode)")
     try:
         store = _keystore(keystore)
     except KeyringUnavailableError:
@@ -447,7 +339,7 @@ def _cmd_check(args: argparse.Namespace, keystore: KeyStore | None) -> int:
         ("self_protect", self_protect),
         ("hooks", _check_hooks(hooks_path)),
         ("writable", _check_writable([policy_path, lockfile])),
-        ("critic", _check_critic(keystore)),
+        ("critic", _check_critic(keystore, policy)),
     ]
     for check_id, result in results:
         print(f"{result.status} {check_id}: {result.message}")
@@ -523,14 +415,25 @@ def _parser() -> argparse.ArgumentParser:
     show_cmd = config_commands.add_parser("show", help="show the effective critic settings")
     show_cmd.set_defaults(handler=_cmd_config_show)
 
-    init = commands.add_parser("init", help="generate gate.yaml and fail-closed hooks")
+    init = commands.add_parser("init", help="generate gate.yaml and merge GATE's hooks")
     init.add_argument("--dir")
-    init.add_argument("--force", action="store_true")
+    init.add_argument(
+        "--global",
+        dest="global_scope",
+        action="store_true",
+        help="write <config_dir>/gate.yaml and merge ~/.claude/settings.json",
+    )
+    init.add_argument("--template", choices=TEMPLATES, default=DEFAULT_TEMPLATE)
+    init.add_argument("--force", action="store_true", help="overwrite an existing gate.yaml")
+    init.add_argument(
+        "--hooks-only", action="store_true", help="only merge hooks; leave gate.yaml untouched"
+    )
     init.add_argument(
         "--managed",
         action="store_true",
         help="write an enterprise managed-settings.json instead of .claude/settings.json",
     )
+    init.add_argument("--signed", action="store_true", help="also run `gate audit enable`")
     init.add_argument("--daemon-url", type=_daemon_url, default=DAEMON_URL)
     init.set_defaults(handler=_cmd_init)
 
@@ -554,10 +457,169 @@ def _parser() -> argparse.ArgumentParser:
     verify.add_argument("audit_log")
     verify.add_argument("--public-key", required=True)
     verify.set_defaults(handler=_cmd_verify_audit)
+
+    explain = commands.add_parser("explain", help="offline dry run of a call or scenario")
+    explain.add_argument("--policy")
+    source = explain.add_mutually_exclusive_group(required=True)
+    source.add_argument("--tool")
+    source.add_argument("--events", metavar="FILE.jsonl")
+    explain.add_argument("--payload", help="tool arguments as a JSON object (--tool only)")
+    explain.add_argument("--prompt")
+    explain.add_argument("--labels", help="comma-separated declared session labels")
+    explain.add_argument("--untrusted-read", action="append", metavar="TEXT")
+    explain.add_argument("--json", action="store_true")
+    explain.set_defaults(handler=_cmd_explain)
+
+    policy = commands.add_parser("policy", help="inspect the effective policy")
+    policy_commands = policy.add_subparsers(dest="policy_command", required=True)
+    show_policy = policy_commands.add_parser("show", help="print the effective merged policy")
+    show_policy.add_argument("--policy")
+    show_policy.add_argument("--format", choices=("yaml", "json"), default="yaml")
+    show_policy.set_defaults(handler=_cmd_policy_show)
+
+    audit_cmd = commands.add_parser("audit", help="summarize an audit.jsonl offline")
+    audit_cmd.add_argument("audit_log")
+    audit_cmd.add_argument("--shadow-report", action="store_true")
+    audit_cmd.add_argument("--json", action="store_true")
+    audit_cmd.set_defaults(handler=_cmd_audit)
+
+    trace = commands.add_parser("trace", help="show the daemon's live decision trace")
+    trace.add_argument("--daemon-url", type=_daemon_url, default=DAEMON_URL)
+    trace.add_argument("--once", action="store_true")
+    trace.add_argument("--limit", type=_trace_limit, default=50)
+    trace.add_argument("--json", action="store_true")
+    trace.set_defaults(handler=_cmd_trace)
+
+    up = commands.add_parser("up", help="start gate-daemon in the background")
+    up.add_argument("--shadow", action="store_true")
+    up.add_argument("--host", default="127.0.0.1")
+    up.add_argument("--port", type=_port, default=8000)
+    up.add_argument("--policy")
+    up.add_argument("--wait", type=_seconds, default=15.0, metavar="SECONDS")
+    up.add_argument("--install-service", action="store_true")
+    up.add_argument("--platform", choices=("linux", "darwin"))
+    up.add_argument("--dry-run", action="store_true")
+    up.set_defaults(handler=_cmd_up)
+
+    down = commands.add_parser("down", help="stop the background gate-daemon")
+    down.add_argument("--uninstall-service", action="store_true")
+    down.add_argument("--platform", choices=("linux", "darwin"))
+    down.add_argument("--dry-run", action="store_true")
+    down.set_defaults(handler=_cmd_down)
+
+    status = commands.add_parser("status", help="show whether gate-daemon is running")
+    status.add_argument("--json", action="store_true")
+    status.add_argument("--policy")
+    status.set_defaults(handler=_cmd_status)
+
+    reload = commands.add_parser("reload", help="validate the policy, then restart the daemon")
+    reload.add_argument("--wait", type=_seconds, default=15.0, metavar="SECONDS")
+    reload.set_defaults(handler=_cmd_reload)
+
+    restore = commands.add_parser("restore", help="restore gate.yaml from its locked snapshot")
+    restore.add_argument("--policy")
+    restore.set_defaults(handler=_cmd_restore)
+
+    demo = commands.add_parser(
+        "demo", help="offline, zero-key walk through Wave 1 with signed receipts"
+    )
+    demo.add_argument("--json", action="store_true", help="print one JSON object")
+    demo.set_defaults(handler=_cmd_demo)
     return parser
 
 
-def main(argv: Sequence[str] | None = None, *, keystore: KeyStore | None = None) -> int:
+def _audit_enable_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="gate audit enable", description="one-command signed audit (SPEC.md §22.3)"
+    )
+    parser.add_argument("--policy")
+    return parser
+
+
+def _port(value: str) -> int:
+    try:
+        port = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("--port must be an integer") from None
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("--port must be between 1 and 65535")
+    return port
+
+
+def _seconds(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a number of seconds") from None
+    if not 0 < seconds <= 600:
+        raise argparse.ArgumentTypeError("must be between 0 and 600 seconds")
+    return seconds
+
+
+def _cmd_init(args: argparse.Namespace, keystore: KeyStore | None) -> int:
+    return cli_init.cmd_init(args, keystore)
+
+
+def _cmd_up(args: argparse.Namespace, keystore: KeyStore | None) -> int:
+    return cli_service.cmd_up(args)
+
+
+def _cmd_down(args: argparse.Namespace, keystore: KeyStore | None) -> int:
+    return cli_service.cmd_down(args)
+
+
+def _cmd_status(args: argparse.Namespace, keystore: KeyStore | None) -> int:
+    return cli_service.cmd_status(args)
+
+
+def _cmd_reload(args: argparse.Namespace, keystore: KeyStore | None) -> int:
+    return cli_service.cmd_reload(args)
+
+
+def _cmd_restore(args: argparse.Namespace, keystore: KeyStore | None) -> int:
+    return cli_service.cmd_restore(args)
+
+
+def _cmd_demo(args: argparse.Namespace, keystore: KeyStore | None) -> int:
+    from gate import demo  # imported lazily: the demo builds its own scheduler
+
+    return demo.main(as_json=args.json)
+
+
+def _trace_limit(value: str) -> int:
+    try:
+        limit = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("--limit must be an integer") from None
+    if not 1 <= limit <= 200:
+        raise argparse.ArgumentTypeError("--limit must be between 1 and 200")
+    return limit
+
+
+def _cmd_explain(args: argparse.Namespace, keystore: KeyStore | None) -> int:
+    return cli_ops.cmd_explain(args)
+
+
+def _cmd_policy_show(args: argparse.Namespace, keystore: KeyStore | None) -> int:
+    return cli_ops.cmd_policy_show(args)
+
+
+def _cmd_audit(args: argparse.Namespace, keystore: KeyStore | None) -> int:
+    return cli_ops.cmd_audit(args)
+
+
+def _cmd_trace(args: argparse.Namespace, keystore: KeyStore | None) -> int:
+    return cli_ops.cmd_trace(args, getattr(args, "http_client", None))
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    keystore: KeyStore | None = None,
+    http_client: Any = None,
+    spawner: Any = None,
+    runner: Any = None,
+) -> int:
     """Run the ``gate`` CLI.
 
     Parameters
@@ -566,20 +628,48 @@ def main(argv: Sequence[str] | None = None, *, keystore: KeyStore | None = None)
         Arguments (default: ``sys.argv[1:]``).
     keystore : KeyStore or None
         Keyring override (default: ``gate.credentials.default_keystore()``).
+    http_client : Any
+        Client for ``gate trace`` and the ``gate up`` / ``reload`` readiness probe
+        (duck-typed on ``get``; default ``httpx.Client``).
+    spawner : Any
+        ``gate.service.Spawner`` for the background daemon (default: detached ``Popen``).
+    runner : Any
+        ``gate.service.Runner`` for ``systemctl`` / ``launchctl`` (default:
+        ``subprocess.run``).
 
     Returns
     -------
     int
-        Exit code: 0 on success, 1 on errors or failed checks. Usage errors raise
-        ``SystemExit(2)`` via ``argparse``.
+        Exit code: 0 on success, 1 on errors or failed checks, 3 from ``gate status`` when
+        stopped. Usage errors raise ``SystemExit(2)`` via ``argparse``.
     """
+    arguments = list(argv) if argv is not None else sys.argv[1:]
+    if arguments[:2] == ["audit", "enable"]:  # reserved word (SPEC.md §22.3)
+        enable = _audit_enable_parser().parse_args(arguments[2:])
+        return cli_init.cmd_audit_enable(enable.policy, keystore)
     parser = _parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    args = parser.parse_args(arguments)
     if args.command == "config" and args.config_command == "set":
         if args.provider == "custom" and not args.api_url:
             parser.error("--api-url is required for provider 'custom'")
+    if args.command == "explain" and args.events is not None and args.payload is not None:
+        parser.error("--payload is only valid with --tool")
+    if args.command == "init":
+        _check_init_combination(parser, args)
+    args.http_client = http_client
+    args.spawner = spawner
+    args.runner = runner
     handler: _Handler = args.handler
     return handler(args, keystore)
+
+
+def _check_init_combination(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.global_scope and (args.dir or args.managed):
+        parser.error("--global cannot be combined with --dir or --managed")
+    if args.hooks_only and (args.force or args.signed):
+        parser.error("--hooks-only cannot be combined with --force or --signed")
+    if args.template == "mcp-gateway" and (args.managed or args.hooks_only):
+        parser.error("--template mcp-gateway writes no Claude Code hooks")
 
 
 if __name__ == "__main__":  # pragma: no cover

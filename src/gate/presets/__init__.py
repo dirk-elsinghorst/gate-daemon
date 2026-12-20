@@ -154,6 +154,8 @@ def resolve_extends(document: Mapping[str, Any]) -> dict[str, Any]:
     preset_ids: set[str] = set()
     for name in names:
         preset = load_preset(name)
+        if "critic_enabled" in preset:  # baseline; a local value overrides it (SPEC.md §20.1)
+            merged["critic_enabled"] = preset["critic_enabled"]
         for label, spec in preset.get("labels", {}).items():
             if label in merged["labels"]:
                 raise ValueError(f"preset {name} redeclares label {label}")

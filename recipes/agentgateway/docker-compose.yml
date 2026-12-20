@@ -1,0 +1,65 @@
+# agentgateway in front of your MCP server, with gate-daemon as its external authorizer.
+#
+#   docker compose up -d        (run from recipes/agentgateway/)
+#
+# Layout: agentgateway shares gate-daemon's network namespace, so the unchanged
+# agentgateway.yaml reaches gate-daemon on 127.0.0.1:8000. gate-daemon binds loopback only:
+# its port (and its unauthenticated /trace routes) is never published. Only agentgateway's MCP
+# port 3000 is published, on the host's loopback by default.
+#
+# Before exposing port 3000 beyond localhost (Fly.io, Railway, a VPS), configure authentication
+# in agentgateway.yaml; see docs/INTEGRATIONS.md. No secret is stored in this file: optional keys
+# are read from your shell or an untracked .env file next to it.
+name: gate-agentgateway
+
+services:
+  gate-daemon:
+    image: python:3.12-slim
+    command:
+      - sh
+      - -c
+      - pip install --no-cache-dir --quiet "gate-daemon[otel-otlp]" && exec gate-daemon
+    environment:
+      GATE_CONFIG: /policy/gate.yaml
+      GATE_HOST: 127.0.0.1
+      GATE_PORT: "8000"
+      GATE_AUDIT_PATH: /data/audit.jsonl
+      # Optional; empty means "unset". Keep keys in .env, never in this file. The policy is
+      # locked by the .gate.lock mounted next to it (an empty GATE_POLICY_SHA256 would mean
+      # lockdown, so it is deliberately not passed through here).
+      GATE_AUDIT_HMAC_KEY: ${GATE_AUDIT_HMAC_KEY:-}
+      GATE_AUDIT_SIGNING_KEY: ${GATE_AUDIT_SIGNING_KEY:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
+    volumes:
+      # A directory holding gate.yaml (e.g. `gate init --template mcp-gateway --dir ./policy`)
+      # and its .gate.lock, mounted read-only so nothing in the container can change it.
+      - ./policy:/policy:ro
+      - gate-audit:/data
+    ports:
+      # agentgateway's MCP listener (it lives in this network namespace).
+      - "127.0.0.1:3000:3000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen("http://127.0.0.1:8000/openapi.json")
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  agentgateway:
+    image: ghcr.io/agentgateway/agentgateway:latest
+    command: ["-f", "/config/agentgateway.yaml"]
+    network_mode: "service:gate-daemon"
+    volumes:
+      - ./agentgateway.yaml:/config/agentgateway.yaml:ro
+    depends_on:
+      gate-daemon:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  gate-audit:

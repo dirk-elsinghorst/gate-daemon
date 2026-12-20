@@ -8,7 +8,9 @@ SHA-256 of the policy file, the daemon starts in lockdown and denies every
 action (``SPEC.md`` §7.9). Without the variable, a sibling ``.gate.lock`` written
 by ``gate lock`` is checked instead (``SPEC.md`` §8.3). The optional ``audit:`` and
 ``telemetry:`` blocks enable signed audit lines and decision spans (``SPEC.md`` §19);
-``GATE_AUDIT_HMAC_KEY`` keys the audit digests.
+``GATE_AUDIT_HMAC_KEY`` keys the audit digests and the live trace's session hashes.
+``GATE_SHADOW_MODE=1`` (or ``create_app(shadow=True)``) enables operator-only shadow mode
+(``SPEC.md`` §21.1); it can never be set from ``gate.yaml``.
 In lockdown the policy file is never parsed; only ``GATE_AUDIT_SIGN=1`` and
 ``GATE_OTEL_ENABLED=1`` (trusted process environment) can then enable signing or spans.
 """
@@ -32,11 +34,13 @@ from gate.adapters.authzen import create_authzen_router
 from gate.adapters.claude import ALLOW_MODES, AllowMode, create_claude_router
 from gate.adapters.ext_authz import create_ext_authz_router
 from gate.adapters.gemini import create_gemini_router
+from gate.adapters.trace import create_trace_router
 from gate.architect import ArchitectConfig
 from gate.audit import AuditConfig, load_signer, resolve_hmac_key
 from gate.presets import resolve_extends
 from gate.scheduler import AuditSink, Scheduler
 from gate.telemetry import TelemetryConfig, build_telemetry
+from gate.trace import TraceBuffer
 from gate.unit import GateUnit
 from gate.units.lockdown import PolicyLockUnit
 from gate.units.security import SecurityGateUnit, SecurityPolicy
@@ -44,6 +48,8 @@ from gate.units.security import SecurityGateUnit, SecurityPolicy
 POLICY_DIGEST_ENV: Final = "GATE_POLICY_SHA256"
 AUDIT_SIGN_ENV: Final = "GATE_AUDIT_SIGN"
 OTEL_ENABLED_ENV: Final = "GATE_OTEL_ENABLED"
+SHADOW_MODE_ENV: Final = "GATE_SHADOW_MODE"
+_FORBIDDEN_KEYS: Final = ("shadow", "shadow_mode")
 _TRUE_VALUES: Final = frozenset({"1", "true"})
 LOCKFILE_NAME: Final = ".gate.lock"
 LOCKFILE_VERSION: Final = 1
@@ -89,11 +95,18 @@ def parse_config(raw: bytes, source: str = "gate.yaml") -> dict[str, Any]:
     Raises
     ------
     ValueError
-        If the document or its required sections are malformed.
+        If the document or its required sections are malformed, or it sets ``shadow`` /
+        ``shadow_mode`` (shadow mode is operator-only, ``SPEC.md`` §21.1).
     """
     data = yaml.safe_load(raw.decode("utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"{source} must contain a YAML mapping")
+    for key in _FORBIDDEN_KEYS:
+        if key in data:
+            raise ValueError(
+                f"{source}: '{key}' is not a policy setting; shadow mode is operator-only "
+                f"(create_app(shadow=True) or {SHADOW_MODE_ENV}=1)"
+            )
     data = resolve_extends(data)
     if not isinstance(data.get("policy_version"), str):
         raise ValueError("policy_version must be a string")
@@ -245,6 +258,7 @@ def create_app(
     audit_path: Path | None = None,
     http_client: httpx.AsyncClient | None = None,
     tracer_provider: Any = None,
+    shadow: bool = False,
 ) -> FastAPI:
     """Create the ``gate-daemon`` FastAPI application.
 
@@ -259,12 +273,14 @@ def create_app(
     tracer_provider : Any
         Optional OpenTelemetry tracer provider for decision spans (``SPEC.md`` §19.4);
         used only when ``telemetry.otel_enabled`` is true.
+    shadow : bool
+        Shadow mode (``SPEC.md`` §21.1); effective as ``shadow or $GATE_SHADOW_MODE``.
 
     Returns
     -------
     FastAPI
         Application with the Claude Code, AuthZEN, ``extAuthz`` and Gemini CLI adapters
-        mounted.
+        and the read-only ``/trace`` routes mounted (``app.state.trace``).
 
     Raises
     ------
@@ -305,6 +321,7 @@ def create_app(
     audit_config, telemetry_config = _with_env_overrides(audit_config, telemetry_config)
     signer = load_signer(audit_config)  # raises AuditSigningError: fail closed
     hmac_key = resolve_hmac_key()
+    trace = TraceBuffer(hmac_key=hmac_key)
     telemetry = build_telemetry(
         telemetry_config, hmac_key=hmac_key, tracer_provider=tracer_provider
     )
@@ -315,10 +332,14 @@ def create_app(
         policy_version=policy_version,
         audit_sink=AuditSink(audit_path, hmac_key=hmac_key, signer=signer),
         telemetry=telemetry,
+        shadow=shadow or _env_flag(SHADOW_MODE_ENV),
+        trace=trace,
     )
 
     app = FastAPI(title="gate-daemon", version=__version__)
     app.state.scheduler = scheduler
+    app.state.trace = trace
+    app.include_router(create_trace_router(trace))
     app.include_router(create_claude_router(scheduler, allow_mode=allow_mode))
     app.include_router(create_authzen_router(scheduler, telemetry=telemetry))
     app.include_router(create_ext_authz_router(scheduler, telemetry=telemetry))

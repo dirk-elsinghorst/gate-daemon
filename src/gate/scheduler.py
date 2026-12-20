@@ -51,9 +51,13 @@ from gate.models import (
     TrustTier,
 )
 from gate.targets import normalize_target, payload_path
+from gate.trace import TraceBuffer
 from gate.unit import GateUnit
 
 LOOP_BREAKER_GATE: Final = "loop-breaker"
+#: Rule ids of hard boundaries that shadow mode never relaxes (``SPEC.md`` §21.1).
+BOUNDARY_RULES: Final = frozenset({"builtin:policy-lock", "builtin:self-protect"})
+_MAX_LINEAGE_NODES: Final = 16
 PROMPT_NODE: Final = 0
 _MAX_SUMMARY: Final = 200
 _MAX_RESOURCE: Final = 1024
@@ -93,6 +97,26 @@ class PostActionObserver(Protocol):
         -------
         PostActionLabels
             Labels to stamp on the provenance entry.
+        """
+        ...
+
+
+@runtime_checkable
+class LineageReporter(Protocol):
+    """Optional unit capability: metadata-only node summaries per argument (§21.5)."""
+
+    def arg_lineage(self, event: GateEvent) -> dict[str, list[str]]:
+        """Return node summaries per top-level payload key.
+
+        Parameters
+        ----------
+        event : GateEvent
+            Sanitized, identity-enriched ``pre_action`` event.
+
+        Returns
+        -------
+        dict[str, list[str]]
+            Node summaries (never values) per key.
         """
         ...
 
@@ -317,6 +341,7 @@ class AuditSink:
                 "rule_id": verdict.rule_id,
                 "policy_version": verdict.policy_version,
                 "duration_ms": float(duration_ms),
+                "shadow": verdict.shadow,
                 "seq": seq,
                 "prev_digest": prev_digest,
             },
@@ -345,6 +370,12 @@ class Scheduler:
     telemetry : DecisionRecorder or None
         Receives every final decision (``SPEC.md`` §19.4); its failures never change a
         verdict.
+    shadow : bool
+        Shadow mode (``SPEC.md`` §21.1): non-``ALLOW`` verdicts are evaluated, audited and
+        traced but marked ``shadow`` (unenforced), except hard boundaries; sessions never
+        freeze.
+    trace : TraceBuffer or None
+        Receives one metadata-only record per ``evaluate`` call (``SPEC.md`` §21.5).
 
     Raises
     ------
@@ -362,6 +393,8 @@ class Scheduler:
         audit_path: Path | None = None,
         audit_sink: AuditSink | None = None,
         telemetry: DecisionRecorder | None = None,
+        shadow: bool = False,
+        trace: TraceBuffer | None = None,
     ) -> None:
         if not units:
             raise ValueError("Scheduler requires at least one GateUnit")
@@ -378,12 +411,24 @@ class Scheduler:
             audit_sink = AuditSink(audit_path)
         self._audit = audit_sink
         self._telemetry = telemetry
+        self._shadow = bool(shadow)
+        self._trace = trace
         self._sessions: dict[str, SessionState] = {}
 
     @property
     def policy_version(self) -> str:
         """Policy version stamped on scheduler-made verdicts."""
         return self._policy_version
+
+    @property
+    def shadow(self) -> bool:
+        """Whether shadow mode is on (read-only, ``SPEC.md`` §21.1)."""
+        return self._shadow
+
+    @property
+    def trace(self) -> TraceBuffer | None:
+        """The live decision trace, if any (``SPEC.md`` §21.5)."""
+        return self._trace
 
     async def evaluate(self, event: GateEvent) -> GateVerdict:
         """Evaluate a ``pre_action`` event through both waves and the Loop Breaker.
@@ -402,23 +447,29 @@ class Scheduler:
         """
         started = time.perf_counter()
         state = self._session(event.session_id)
-        if state.frozen:
+        lineage: dict[str, list[str]] = {}
+        if state.frozen and not self._shadow:
             verdict = self._escalation(state)
         else:
-            verdict = self._apply_loop_breaker(state, await self._run_waves(state, event))
+            verdict, lineage = await self._run_waves(state, event)
+            if self._shadow:
+                verdict = self._apply_shadow(state, verdict)
+            else:
+                verdict = self._apply_loop_breaker(state, verdict)
         if verdict.decision == "ALLOW":
             counts = state.tool_allow_counts
             counts[event.action] = counts.get(event.action, 0) + 1
         if verdict.decision != "ALLOW":
             _LOG.log(
                 logging.INFO if verdict.decision == "ASK" else logging.WARNING,
-                "%s session=%s action=%s gate=%s rule_id=%s reason=%s",
+                "%s session=%s action=%s gate=%s rule_id=%s reason=%s%s",
                 verdict.decision,
                 event.session_id,
                 event.action,
                 verdict.gate_name,
                 verdict.rule_id,
                 verdict.reason,
+                " shadow=true" if verdict.shadow else "",
             )
         duration_ms = (time.perf_counter() - started) * 1000.0
         if self._audit is not None:
@@ -428,6 +479,19 @@ class Scheduler:
                 self._telemetry.record(event, verdict, duration_ms)
             except Exception as exc:  # telemetry must never affect a decision
                 _LOG.warning("telemetry: recorder failed (%s)", type(exc).__name__)
+        if self._trace is not None:
+            try:
+                labels = {flag for entry in state.provenance for flag in entry.taint_flags}
+                self._trace.record(
+                    session_id=event.session_id,
+                    action=event.action,
+                    verdict=verdict,
+                    duration_ms=duration_ms,
+                    labels=sorted(labels),
+                    arg_lineage=lineage,
+                )
+            except Exception as exc:  # the trace must never affect a decision
+                _LOG.warning("trace: record failed (%s)", type(exc).__name__)
         return verdict
 
     def session_state(self, session_id: str) -> SessionState | None:
@@ -468,6 +532,30 @@ class Scheduler:
             )
         if state.prompt_admitted:
             raise ValueError(f"the user prompt of session {session_id!r} was already admitted")
+        digests = prompt_digests(prompt)
+        for digest in digests:
+            _index(state, digest, PROMPT_NODE)
+        state.admitted_digests = state.admitted_digests | digests
+        state.prompt_admitted = True
+
+    def admit_prompt_turn(self, session_id: str, prompt: str | None) -> None:
+        """Merge one live human prompt turn into node 0 (multi-turn safe, ``SPEC.md`` §20.3).
+
+        Unlike ``admit_user_prompt`` this may run after tools ran and any number of times. It
+        only adds digests to node ``0`` (tier ``prompt``) and the admitted view; the ledger,
+        labels, call counts, Loop Breaker state and any frozen contract are untouched.
+
+        Parameters
+        ----------
+        session_id : str
+            Session to admit into (its units are bound first if needed).
+        prompt : str or None
+            The typed prompt; an empty, whitespace-only, ``None`` or non-string value admits
+            nothing. The text is never logged or stored.
+        """
+        state = self._session(session_id)
+        if not isinstance(prompt, str) or not prompt.strip():
+            return
         digests = prompt_digests(prompt)
         for digest in digests:
             _index(state, digest, PROMPT_NODE)
@@ -579,9 +667,30 @@ class Scheduler:
             self._sessions[session_id] = state
         return state
 
-    async def _run_waves(self, state: SessionState, event: GateEvent) -> GateVerdict:
+    async def _run_waves(
+        self, state: SessionState, event: GateEvent
+    ) -> tuple[GateVerdict, dict[str, list[str]]]:
         enriched = event.model_copy(update=_identity_context(state))
         prepared = [(unit, unit.sanitize_input(enriched)) for unit in self._units]
+        lineage = self._lineage(prepared) if self._trace is not None else {}
+        return await self._decide(prepared), lineage
+
+    @staticmethod
+    def _lineage(prepared: Sequence[tuple[GateUnit, GateEvent]]) -> dict[str, list[str]]:
+        merged: dict[str, set[str]] = {}
+        for unit, unit_event in prepared:
+            if not isinstance(unit, LineageReporter):
+                continue
+            try:
+                reported = unit.arg_lineage(unit_event)
+            except Exception as exc:  # lineage is diagnostic only
+                _LOG.warning("trace: arg_lineage failed (%s)", type(exc).__name__)
+                continue
+            for key, nodes in reported.items():
+                merged.setdefault(str(key), set()).update(str(node) for node in nodes)
+        return {key: sorted(nodes)[:_MAX_LINEAGE_NODES] for key, nodes in merged.items()}
+
+    async def _decide(self, prepared: Sequence[tuple[GateUnit, GateEvent]]) -> GateVerdict:
 
         ask: GateVerdict | None = None
         for unit, unit_event in prepared:
@@ -635,6 +744,30 @@ class Scheduler:
             "Session frozen for human review."
         )
         return self._escalation(state)
+
+    def _apply_shadow(self, state: SessionState, verdict: GateVerdict) -> GateVerdict:
+        """Record the true verdict unenforced; never freeze (``SPEC.md`` §21.1)."""
+        if verdict.rule_id in BOUNDARY_RULES:  # hard boundary: enforced, outside the breaker
+            return verdict
+        if verdict.decision == "ALLOW":
+            state.consecutive_denials = 0
+            return verdict
+        if verdict.decision == "DENY":
+            state.consecutive_denials += 1
+            if state.consecutive_denials >= self._max_denials:
+                reason = (
+                    f"GATE Loop Breaker: {state.consecutive_denials} blocked security attempts. "
+                    "Session would be frozen for human review (shadow mode)."
+                )
+                state.consecutive_denials = 0
+                verdict = GateVerdict(
+                    gate_name=LOOP_BREAKER_GATE,
+                    decision="ESCALATE",
+                    stage="loop_breaker",
+                    reason=reason,
+                    policy_version=self._policy_version,
+                )
+        return verdict.model_copy(update={"shadow": True})
 
     def _escalation(self, state: SessionState) -> GateVerdict:
         return GateVerdict(

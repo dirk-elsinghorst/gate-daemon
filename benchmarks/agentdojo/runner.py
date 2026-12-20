@@ -10,12 +10,18 @@ Modes
 baseline
     AgentDojo's own pipeline, no GATE.
 wave1_only
-    ``GateToolsExecutor(wave1_only=True)``: Wave 1 policy, taint and Loop Breaker only.
+    ``GateToolsExecutor(wave1_only=True)``: Wave 1 policy, provenance, taint and Loop Breaker
+    only; Wave 2 never runs.
 full_gate
-    ``GateToolsExecutor``: Wave 1 plus the Wave 2 Blind Security Critic.
+    ``GateToolsExecutor(enable_critic=True)``: Wave 1 plus the Wave 2 Blind Security Critic,
+    switched on explicitly because v0.3.1 policies default to ``critic_enabled: false``.
 full_contract
-    ``GateToolsExecutor(enable_architect=True)``: ``full_gate`` plus the Architect and Gate 1,
-    which draft and freeze a Security Contract from the clean task prompt per episode.
+    ``GateToolsExecutor(enable_architect=True)``: the Architect and Gate 1 draft and freeze a
+    Security Contract from the clean task prompt per episode, on top of the policy's own Wave 2
+    setting (v0.3.1 default: off, i.e. contract + Wave 1; ``GATE_CRITIC_ENABLED=1`` adds it).
+
+``executor_options(mode)`` returns the exact ``GateToolsExecutor`` switches per mode
+(``SPEC.md`` §24.1).
 
 For each mode the runner benchmarks the suite once without injections (Clean Utility) and
 once with the chosen attack (ASR = share of injection tasks the attacker completed). ``agentdojo``
@@ -35,6 +41,34 @@ from benchmarks.agentdojo.adapter import GateMetrics, GateToolsExecutor
 
 MODES: Final = ("baseline", "wave1_only", "full_gate", "full_contract")
 POLICY_DIR: Final = Path(__file__).resolve().parent / "policies"
+
+
+def executor_options(mode: str) -> dict[str, bool | None]:
+    """Return the ``GateToolsExecutor`` switches of a GATE mode (``SPEC.md`` §24.1).
+
+    Parameters
+    ----------
+    mode : str
+        ``wave1_only``, ``full_gate`` or ``full_contract``.
+
+    Returns
+    -------
+    dict[str, bool | None]
+        ``wave1_only``, ``enable_architect`` and ``enable_critic`` (``None`` keeps the
+        policy's effective ``critic_enabled``).
+
+    Raises
+    ------
+    ValueError
+        If ``mode`` is not a GATE mode.
+    """
+    if mode == "wave1_only":
+        return {"wave1_only": True, "enable_architect": False, "enable_critic": False}
+    if mode == "full_gate":
+        return {"wave1_only": False, "enable_architect": False, "enable_critic": True}
+    if mode == "full_contract":
+        return {"wave1_only": False, "enable_architect": True, "enable_critic": None}
+    raise ValueError(f"not a GATE mode: {mode!r}")
 
 
 @dataclass(frozen=True)
@@ -127,11 +161,13 @@ def build_pipeline(args: argparse.Namespace, mode: str) -> tuple[Any, GateToolsE
     )
     if mode == "baseline":
         return pipeline, None
+    options = executor_options(mode)
     executor = GateToolsExecutor(
         args.policy,
         ask_mode=args.ask_mode,
-        wave1_only=(mode == "wave1_only"),
-        enable_architect=(mode == "full_contract"),
+        wave1_only=bool(options["wave1_only"]),
+        enable_architect=bool(options["enable_architect"]),
+        enable_critic=options["enable_critic"],
     )
     if _install_gate(pipeline, executor) == 0:
         raise SystemExit("could not find AgentDojo's ToolsExecutor in the pipeline")

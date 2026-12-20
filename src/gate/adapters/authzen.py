@@ -133,7 +133,23 @@ def to_evaluation_response(verdict: GateVerdict) -> dict[str, Any]:
         standard clients fail closed while GATE-aware clients can route the
         request to human approval. ``ASK`` and ``ESCALATE`` add structured
         ``context.obligations`` (``step_up`` / ``terminate_session``, ``SPEC.md`` §18.1).
+        ``context.shadow`` is always present; a shadowed verdict (``SPEC.md`` §21.1) answers
+        ``decision: true`` with ``ask: false``, no obligations and the true ``verdict``.
     """
+    if verdict.shadow:
+        return {
+            "decision": True,
+            "context": {
+                "gate": verdict.gate_name,
+                "stage": verdict.stage,
+                "reason": verdict.reason,
+                "policy_version": verdict.policy_version,
+                "verdict": verdict.decision,
+                "ask": False,
+                "rule_id": verdict.rule_id,
+                "shadow": True,
+            },
+        }
     context: dict[str, Any] = {
         "gate": verdict.gate_name,
         "stage": verdict.stage,
@@ -142,6 +158,7 @@ def to_evaluation_response(verdict: GateVerdict) -> dict[str, Any]:
         "verdict": verdict.decision,
         "ask": verdict.decision == "ASK",
         "rule_id": verdict.rule_id,
+        "shadow": False,
     }
     obligation = {"ASK": "step_up", "ESCALATE": "terminate_session"}.get(verdict.decision)
     if obligation is not None:

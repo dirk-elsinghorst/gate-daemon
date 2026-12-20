@@ -24,7 +24,10 @@ GATE_CRITIC_MODEL
     Model name (else ``config.json``, the policy's ``critic_model``, the provider default).
 GATE_CRITIC_MOCK
     ``allow`` or ``deny`` to short-circuit the critic offline; any other
-    non-empty value fails closed.
+    non-empty value fails closed. Ignored while Wave 2 is disabled.
+GATE_CRITIC_ENABLED
+    ``1`` or ``true`` turns Wave 2 on for every bound policy; it can never turn it off
+    (``SPEC.md`` §20.1). Wave 2 is otherwise off unless ``critic_enabled: true``.
 """
 
 from __future__ import annotations
@@ -53,9 +56,15 @@ from gate.identity import (
     UNTRUSTED,
     argument_values,
     best_tier,
+    embedded_targets,
     identity_digest,
     identity_values,
+    normalize_identity,
     output_digests,
+    tier_rank,
+    token_identity,
+    token_targets,
+    token_urls,
 )
 from gate.models import (
     Decision,
@@ -84,24 +93,30 @@ from gate.unit import GateUnit
 from gate.units.expressions import CompiledExpr, ExprInputs, compile_expr
 from gate.units.policy import (
     DEFAULT_READ_ONLY_TOOLS,
+    OriginRequirement,
     Probe,
     Rule,
     SecurityPolicy,
     any_matches,
+    critic_tool_matches,
 )
 from gate.units.probes import ProbePlugin, ProbeRunner
 
 __all__ = [
+    "CRITIC_ENABLED_ENV",
     "CRITIC_SYSTEM_PROMPT",
     "CriticError",
     "CriticReply",
     "SecurityGateUnit",
     "SecurityPolicy",
+    "argument_origins",
     "is_high_risk",
     "needs_critic",
     "parse_critic_response",
 ]
 
+CRITIC_ENABLED_ENV: Final = "GATE_CRITIC_ENABLED"
+_TRUE_VALUES: Final = frozenset({"1", "true"})
 CONTRACT_TOOL_RULE: Final = "contract:tool-not-allowed"
 CONTRACT_EXPR_RULE: Final = "contract:expr-denied"
 CONTRACT_MAX_CALLS_RULE: Final = "contract:max-calls"
@@ -152,6 +167,7 @@ def needs_critic(
     *,
     read_only_tools: Collection[str] = READ_ONLY_TOOLS,
     critic_labels: Collection[str] | None = None,
+    critic_tools: Collection[str] | None = None,
 ) -> bool:
     """Return whether ``action`` must meet the Wave 2 critic (``SPEC.md`` §9.3, §15).
 
@@ -166,15 +182,21 @@ def needs_critic(
         Claude Code ``Read``, ``Glob``, ``Grep`` and ``LS``).
     critic_labels : Collection[str] or None
         Labels whose ``triggers_critic`` is true; ``None`` means every label triggers.
+    critic_tools : Collection[str] or None
+        Tool patterns (exact, or a trailing-``*`` prefix) that always meet the critic
+        (``SPEC.md`` §20.2); ``None`` keeps the high-risk set of ``is_high_risk``.
 
     Returns
     -------
     bool
-        Always ``True`` for high-risk tools (``Bash``, ``Write``, ``Edit``, ``mcp__*``).
+        Always ``True`` for a ``critic_tools`` match (by default the high-risk tools).
         Otherwise ``False`` for ``read_only_tools``, and ``True`` iff the session holds at
         least one triggering label.
     """
-    if is_high_risk(action):
+    always = (
+        is_high_risk(action) if critic_tools is None else critic_tool_matches(critic_tools, action)
+    )
+    if always:
         return True
     if action in read_only_tools:
         return False
@@ -432,7 +454,8 @@ class SecurityGateUnit(GateUnit):
 
         held = session_labels(event)
         carried = target_labels(policy, event, targets)
-        inputs = ExprInputs(event.action, event.payload, held, identity_origins(event))
+        origins = identity_origins(event)
+        inputs = ExprInputs(event.action, event.payload, held, origins)
         ask: GateVerdict | None = None
         for rule in policy.rules:
             rule_targets: Sequence[str] = targets
@@ -444,12 +467,17 @@ class SecurityGateUnit(GateUnit):
                 rule_carried = target_labels(policy, event, rule_targets)
             if not self._rule_matches(rule, event, path, rule_targets, held, rule_carried):
                 continue
+            origin_failure: tuple[str, str] | None = None
+            if rule.require_origin is not None:
+                origin_failure = _origin_failure(rule.id, rule.require_origin, event, origins)
+                if origin_failure is None:
+                    continue
             failed = False
             if rule.expr is not None:
                 matched, failed = _evaluate_expr(rule.expr, "rule", rule.id, inputs, rule_carried)
                 if not matched:
                     continue
-            verdict = self._rule_verdict(rule, held, rule_carried, failed)
+            verdict = self._rule_verdict(rule, held, rule_carried, failed, origin_failure)
             if rule.decision == "DENY":
                 return verdict
             ask = ask or verdict
@@ -480,7 +508,7 @@ class SecurityGateUnit(GateUnit):
             ask = ask or verdict
         contract = self._contracts.get(event.session_id)
         if contract is not None:
-            denied = self._contract_verdict(contract, event, inputs, carried)
+            denied = self._contract_verdict(contract, event, inputs, carried, policy)
             if denied is not None:
                 return denied
         return ask
@@ -521,9 +549,12 @@ class SecurityGateUnit(GateUnit):
         event: GateEvent,
         inputs: ExprInputs,
         carried: frozenset[str],
+        policy: SecurityPolicy,
     ) -> GateVerdict | None:
         action = event.action
-        if action not in contract.allowed_tools:
+        # Read-only lookups are never starved by allowed_tools; high-risk tools never exempt.
+        exempt = action in policy.read_only_tools and not is_high_risk(action)
+        if action not in contract.allowed_tools and not exempt:
             return self._verdict(
                 "DENY",
                 "deterministic",
@@ -580,6 +611,10 @@ class SecurityGateUnit(GateUnit):
             Label descriptions are redacted from the critic's reason.
         """
         policy = self._policies.get(event.session_id)
+        if policy is not None and not _critic_enabled(policy):
+            return self._verdict(
+                "ALLOW", "probabilistic", "Blind Critic disabled (critic_enabled: false)."
+            )
         routed = (
             needs_critic(event.action, session_labels(event))
             if policy is None
@@ -588,6 +623,7 @@ class SecurityGateUnit(GateUnit):
                 session_labels(event),
                 read_only_tools=policy.read_only_tools,
                 critic_labels=policy.critic_labels,
+                critic_tools=policy.critic_tools,
             )
         )
         if not routed:
@@ -633,6 +669,29 @@ class SecurityGateUnit(GateUnit):
         reason = _redact_descriptions(reply.reason.strip(), policy)
         reason = reason[:_MAX_CRITIC_REASON] or "no reason given"
         return self._verdict(reply.decision, "probabilistic", f"Blind Critic: {reason}")
+
+    def arg_lineage(self, event: GateEvent) -> dict[str, list[str]]:
+        """Return metadata-only node summaries per top-level payload key (``SPEC.md`` §21.5).
+
+        Whole identity values are looked up by digest; a string that fails the §14.2 shape
+        guard (a shell ``command``, say) is looked up by its embedded targets (§20.5). This
+        is reported whatever ``include_arg_lineage`` says and never contains a value.
+
+        Parameters
+        ----------
+        event : GateEvent
+            Sanitized, identity-enriched ``pre_action`` event.
+
+        Returns
+        -------
+        dict[str, list[str]]
+            Sorted node summaries per key (at most 16); ``{}`` when admission is disabled
+            or the session is unbound.
+        """
+        policy = self._policies.get(event.session_id)
+        if policy is None or not policy.admission.enabled:
+            return {}
+        return _trace_lineage(event, policy)
 
     def post_action_labels(self, event: GateEvent) -> PostActionLabels:
         """Return the labels earned by a completed action (zero LLM calls).
@@ -783,9 +842,18 @@ class SecurityGateUnit(GateUnit):
         return any_matches(rule.matchers, event, path, targets)
 
     def _rule_verdict(
-        self, rule: Rule, held: frozenset[str], carried: frozenset[str], failed: bool = False
+        self,
+        rule: Rule,
+        held: frozenset[str],
+        carried: frozenset[str],
+        failed: bool = False,
+        origin_failure: tuple[str, str] | None = None,
     ) -> GateVerdict:
         parts = [f"GATE rule '{rule.id}' ({rule.decision})"]
+        if origin_failure is not None and rule.require_origin is not None:
+            param, tier = origin_failure
+            allowed = sorted(rule.require_origin.allowed, key=tier_rank, reverse=True)
+            parts.append(f"origin of '{param}' is {tier} (allowed: {', '.join(allowed)})")
         if failed:
             parts.append("expr could not be evaluated; failing closed")
         if rule.session_has:
@@ -876,6 +944,104 @@ class SecurityGateUnit(GateUnit):
             policy_version=self.policy_version,
             rule_id=rule_id,
         )
+
+
+def _critic_enabled(policy: SecurityPolicy) -> bool:
+    """Return the effective Wave 2 flag: the policy's, or the additive env override (§20.1)."""
+    if policy.critic_enabled:
+        return True
+    return os.environ.get(CRITIC_ENABLED_ENV, "").strip().lower() in _TRUE_VALUES
+
+
+# --------------------------------------------------------------------------- require_origin
+
+
+def _is_empty(value: object) -> bool:
+    return value is None or (isinstance(value, str | list | tuple | dict) and len(value) == 0)
+
+
+def _worst(tiers: Sequence[str]) -> str:
+    return min(tiers, key=tier_rank)
+
+
+def _value_tier(value: object, origins: Mapping[str, str]) -> str:
+    """``extract: value``: the ``arg_origin`` tier of a whole value (§14.9)."""
+    if isinstance(value, str):
+        normalized = normalize_identity(value)
+        return UNSEEN if normalized is None else origins.get(identity_digest(normalized), UNSEEN)
+    if isinstance(value, list | tuple) and value and all(isinstance(v, str) for v in value):
+        return _worst([_value_tier(v, origins) for v in value])
+    return UNSEEN
+
+
+def _targets_tier(value: object, origins: Mapping[str, str]) -> str | None:
+    """``extract: targets``: worst token tier over embedded targets; ``None`` if none (§20.5)."""
+    return _token_tier(value, origins, token_targets)
+
+
+def _token_tier(
+    value: object, origins: Mapping[str, str], extract: Callable[[str], tuple[str, ...]]
+) -> str | None:
+    """Worst per-token tier over what ``extract`` finds; ``None`` if nothing (§20.5, §24.4)."""
+    if isinstance(value, str):
+        texts: Sequence[str] = (value,)
+    elif isinstance(value, list | tuple) and all(isinstance(v, str) for v in value):
+        texts = [v for v in value if isinstance(v, str)]
+    else:
+        return UNSEEN
+    worst: str | None = None
+    for text in texts:
+        for token in text.split():
+            targets = extract(token)
+            if not targets:
+                continue
+            whole = token_identity(token)
+            whole_tier = UNSEEN if whole is None else origins.get(identity_digest(whole), UNSEEN)
+            embedded = _worst([origins.get(identity_digest(t), UNSEEN) for t in targets])
+            tier = best_tier((whole_tier, embedded))
+            worst = tier if worst is None else _worst((worst, tier))
+    return worst
+
+
+def _urls_tier(value: object, origins: Mapping[str, str]) -> str | None:
+    """``extract: urls``: worst token tier over embedded web links; ``None`` if none (§24.4).
+
+    The same per-token lookup as ``extract: targets`` (a token supplied verbatim at a tier
+    vouches for its links), but only URLs and scheme-less ``www.`` links count, so email
+    addresses and file names in prose never fire. Evaluation only: nothing is admitted.
+    """
+    return _token_tier(value, origins, token_urls)
+
+
+def _origin_failure(
+    rule_id: str, requirement: OriginRequirement, event: GateEvent, origins: Mapping[str, str]
+) -> tuple[str, str] | None:
+    """Return ``(param, worst tier)`` of the first failing parameter, or ``None`` (§20.5).
+
+    Never raises: an internal error fails closed (the rule fires) and is logged with the rule
+    id and error type only, never a value.
+    """
+    try:
+        for param in requirement.params:
+            value = event.payload.get(param)
+            if _is_empty(value):
+                continue
+            if requirement.extract == "value":
+                tier: str | None = _value_tier(value, origins)
+            elif requirement.extract == "urls":
+                tier = _urls_tier(value, origins)
+            else:
+                tier = _targets_tier(value, origins)
+            if tier is not None and tier not in requirement.allowed:
+                return param, tier
+        return None
+    except Exception as exc:  # fail closed without leaking payload text
+        _LOG.warning(
+            "require_origin evaluation failed: rule %s (%s); failing closed.",
+            rule_id,
+            type(exc).__name__,
+        )
+        return requirement.params[0], UNSEEN
 
 
 @dataclass(frozen=True, slots=True)
@@ -1053,6 +1219,74 @@ def _arg_lineage(event: GateEvent, policy: SecurityPolicy) -> dict[str, list[str
         if summaries:
             lineage[key] = summaries
     return lineage
+
+
+def _top_level_strings(value: object) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list | tuple):
+        return [item for item in value if isinstance(item, str)]
+    return []
+
+
+def _trace_lineage(event: GateEvent, policy: SecurityPolicy) -> dict[str, list[str]]:
+    """Like ``_arg_lineage``, plus embedded targets of non-identity strings (§21.5)."""
+    entries = {e.node_id: e for e in event.provenance_trace if e.node_id is not None}
+    free_text = policy.admission.free_text_keys
+    lineage: dict[str, list[str]] = {}
+    whole = argument_values(event.payload, free_text)
+    if not isinstance(event.payload, Mapping):
+        return lineage
+    for key, value in event.payload.items():
+        if not isinstance(key, str) or key.lower() in free_text:
+            continue
+        digests = {identity_digest(v) for v in whole.get(key, ())}
+        for text in _top_level_strings(value):
+            if normalize_identity(text) is None:
+                digests.update(identity_digest(t) for t in embedded_targets(text))
+        nodes: set[int] = set()
+        for digest in digests:
+            nodes.update(event.identity_nodes.get(digest, ()))
+        summaries = sorted({_node_summary(n, entries) for n in nodes})[:_MAX_LINEAGE_NODES]
+        if summaries:
+            lineage[key] = summaries
+    return lineage
+
+
+def argument_origins(event: GateEvent, policy: SecurityPolicy) -> dict[str, str]:
+    """Return the origin tier of each top-level payload key, never a value (§21.2).
+
+    Parameters
+    ----------
+    event : GateEvent
+        Identity-enriched event (``identity_nodes`` and the ledger).
+    policy : SecurityPolicy
+        Resolved policy (its free-text keys are skipped).
+
+    Returns
+    -------
+    dict[str, str]
+        ``key -> tier``: the whole-value tier (§14.9) when the value passes the §14.2 shape
+        guard, else the ``targets`` tier (§20.5) when it embeds targets; other keys are
+        omitted. ``{}`` when admission is disabled.
+    """
+    if not policy.admission.enabled or not isinstance(event.payload, Mapping):
+        return {}
+    origins = identity_origins(event)
+    result: dict[str, str] = {}
+    for key, value in event.payload.items():
+        if not isinstance(key, str) or key.lower() in policy.admission.free_text_keys:
+            continue
+        strings = _top_level_strings(value)
+        if not strings or len(strings) != (len(value) if isinstance(value, list | tuple) else 1):
+            continue
+        if all(normalize_identity(text) is not None for text in strings):
+            result[key] = _value_tier(value, origins)
+            continue
+        tier = _targets_tier(value, origins)
+        if tier is not None:
+            result[key] = tier
+    return result
 
 
 def _node_summary(node_id: int, entries: Mapping[int, ProvenanceEntry]) -> str:

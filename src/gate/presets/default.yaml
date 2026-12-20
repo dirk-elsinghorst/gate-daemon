@@ -3,6 +3,9 @@
 context_mode: "BLIND"
 self_protect: true
 
+# Zero-key default: Wave 1 + Provenance DAG only; the Blind Critic is opt-in (SPEC.md §20.1).
+critic_enabled: false
+
 # Side-effect-free Claude Code tools that skip Wave 2 even in a tainted session (SPEC.md §15.1).
 read_only_tools: ["Read", "Grep", "Glob", "LS"]
 

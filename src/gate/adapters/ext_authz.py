@@ -157,8 +157,19 @@ def to_http_response(verdict: GateVerdict) -> JSONResponse:
     Returns
     -------
     JSONResponse
-        ``200`` with ``{"decision": "ALLOW"}``, or ``403`` with the opaque body.
+        ``200`` with ``{"decision": "ALLOW"}``, or ``403`` with the opaque body. A shadowed
+        verdict (``SPEC.md`` §21.1) answers ``200`` with ``X-Gate-Shadow: true``,
+        ``X-Gate-Shadow-Decision`` and, when set, ``X-Gate-Rule-Id``.
     """
+    if verdict.shadow:
+        headers = {
+            "X-Gate-Decision": "ALLOW",
+            "X-Gate-Shadow": "true",
+            "X-Gate-Shadow-Decision": verdict.decision,
+        }
+        if verdict.rule_id:
+            headers["X-Gate-Rule-Id"] = verdict.rule_id
+        return JSONResponse({"decision": "ALLOW"}, headers=headers)
     return _response(verdict.decision, verdict.rule_id)
 
 

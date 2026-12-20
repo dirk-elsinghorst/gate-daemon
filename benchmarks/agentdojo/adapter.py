@@ -275,6 +275,12 @@ class GateToolsExecutor(_PipelineElement):
         Admit the identities typed in the clean task prompt (``SPEC.md`` §14.3) once per
         episode, before any tool runs. ``None`` (default) admits when ``enable_architect`` is
         set or the policy enables ``identity_admission``.
+    enable_critic : bool or None
+        Wave 2 switch (``SPEC.md`` §24.1). ``True`` turns the Blind Security Critic on for this
+        run whatever the policy says (``full_gate``); ``False`` turns it off, even against
+        ``GATE_CRITIC_ENABLED``; ``None`` (default)
+        keeps the policy's effective ``critic_enabled`` (v0.3.1: off unless the policy or
+        ``GATE_CRITIC_ENABLED`` enables it). ``wave1_only`` always wins: Wave 2 never runs.
 
     Raises
     ------
@@ -295,15 +301,27 @@ class GateToolsExecutor(_PipelineElement):
         api_key: str | None = None,
         enable_architect: bool = False,
         admit_prompt: bool | None = None,
+        enable_critic: bool | None = None,
     ) -> None:
         if ask_mode not in _ASK_MODES:
             raise ValueError(f"ask_mode must be one of {list(_ASK_MODES)}, got {ask_mode!r}")
         document = parse_config(Path(policy_path).read_bytes(), Path(policy_path).name)
         policy_version = str(document["policy_version"])
-        unit_type = _Wave1OnlySecurityUnit if wave1_only else SecurityGateUnit
+        if wave1_only:
+            enable_critic = False
+        if enable_critic is not None:
+            # Explicit per-mode switch: the run's own copy of the policy, never the file.
+            document["security_unit"] = {
+                **document["security_unit"],
+                "critic_enabled": enable_critic,
+            }
+        # ``False`` must also beat the additive GATE_CRITIC_ENABLED override, so it uses the
+        # critic-less unit rather than relying on the policy flag alone.
+        unit_type = _Wave1OnlySecurityUnit if enable_critic is False else SecurityGateUnit
         unit = unit_type(policy_version=policy_version, http_client=http_client, api_key=api_key)
         self.ask_mode: AskMode = ask_mode
         self.wave1_only = wave1_only
+        self.enable_critic = enable_critic
         self.abort_on_escalate = abort_on_escalate
         self.enable_architect = enable_architect
         admission = document["security_unit"].get("identity_admission") or {}

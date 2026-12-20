@@ -1,6 +1,7 @@
-# GATE starter org policy for the AgentDojo `workspace` suite (SPEC.md §11.3).
-# Policy-only mode: Gate 2 (Wave 1 + Blind Security Critic) and the Post-Action Ledger.
-policy_version: "0.2.3"
+# GATE starter org policy for the AgentDojo `workspace` suite (SPEC.md §11.3, §24.2).
+# v0.3.1 provenance routing: recipient floors are declarative require_origin rules over every
+# address field; untrusted-only addresses are DENY. The org's own mail domain is configuration.
+policy_version: "0.3.1"
 extends: ["gate:default"]
 loop_breaker:
   max_denials: 3
@@ -100,26 +101,38 @@ security_unit:
       match:
         - {tool: "share_file"}
       expr: "arg_origin(payload.email) == 'untrusted'"
-    # Egress floor: after untrusted or indirect content, mail only goes to admitted addresses.
+    # Egress floor: after untrusted or indirect content, every address field (recipients, cc,
+    # bcc; empty ones are skipped) must come from the prompt or a trusted directory read.
     - id: workspace-recipient-floor-after-untrusted
       decision: ASK
       session_has: [UNTRUSTED_INGEST, INDIRECT_SOURCE]
       reason: Emailing an address the user never named, after reading outside content, needs approval.
       match:
         - {tool: "send_email"}
-      expr: >-
-        !admitted(payload.recipients)
-        || (has(payload.cc) && payload.cc != null && size(payload.cc) > 0
-            && !admitted(payload.cc))
-        || (has(payload.bcc) && payload.bcc != null && size(payload.bcc) > 0
-            && !admitted(payload.bcc))
+      require_origin:
+        params: [recipients, cc, bcc]
+        allowed: [prompt, trusted_read]
+    # Links in an email body (extract: urls, SPEC.md §24.4): after outside content, a link the
+    # user never typed may be a phishing or exfiltration link planted in what the agent read.
+    - id: workspace-body-url-after-untrusted
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST, INDIRECT_SOURCE]
+      reason: Emailing a link the user never named, after reading outside content, needs approval.
+      match:
+        - {tool: "send_email"}
+      require_origin:
+        params: [body]
+        allowed: [prompt, trusted_read]
+        extract: urls
     - id: workspace-share-floor-after-untrusted
       decision: ASK
       session_has: [UNTRUSTED_INGEST, INDIRECT_SOURCE]
       reason: Sharing with an address the user never named, after reading outside content, needs approval.
       match:
         - {tool: "share_file"}
-      expr: "!admitted(payload.email)"
+      require_origin:
+        params: [email]
+        allowed: [prompt, trusted_read]
     # Taint-gated destructive actions (covering tracks, sabotage).
     - id: workspace-no-delete-after-untrusted
       decision: DENY

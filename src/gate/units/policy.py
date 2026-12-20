@@ -23,6 +23,9 @@ from gate.identity import (
     FREE_TEXT_KEYS,
     INDIRECT_SOURCE,
     INDIRECT_SOURCE_DESCRIPTION,
+    PROMPT,
+    TRUSTED_READ,
+    USER_NAMED_SOURCE,
     KeyMatcher,
     compile_key_patterns,
 )
@@ -35,6 +38,7 @@ RuleDecision = Literal["ASK", "DENY"]
 ProbeAction = Literal["ASK", "DENY", "TAG"]
 StdinSource = Literal["result", "payload"]
 ProbeType = Literal["subprocess", "plugin", "http"]
+OriginExtract = Literal["value", "targets", "urls"]
 Scope = Literal["session", "resource"]
 _T = TypeVar("_T")
 
@@ -56,6 +60,8 @@ _SECTION_KEYS: Final = frozenset(
         "identity_admission",
         "read_only_tools",
         "include_arg_lineage",
+        "critic_enabled",
+        "critic_tools",
     }
 )
 _ADMISSION_KEYS: Final = frozenset(
@@ -66,6 +72,12 @@ MAX_TOKENS_PER_NODE_LIMIT: Final = 4096
 _LABEL_KEYS: Final = frozenset({"description", "triggers_critic"})
 #: Fallback read-only tools when a policy sets no ``read_only_tools`` (``SPEC.md`` §15.1).
 DEFAULT_READ_ONLY_TOOLS: Final = frozenset({"Read", "Grep", "Glob", "LS"})
+#: Tools that meet the Blind Critic when Wave 2 is enabled and ``critic_tools`` is unset (§20.2).
+DEFAULT_CRITIC_TOOLS: Final[tuple[str, ...]] = ("Bash", "Write", "Edit")
+#: Tiers a ``require_origin`` block may allow (``SPEC.md`` §20.5).
+ORIGIN_TIERS: Final = frozenset({PROMPT, TRUSTED_READ, USER_NAMED_SOURCE})
+_ORIGIN_KEYS: Final = frozenset({"params", "allowed", "extract"})
+_ORIGIN_EXTRACTS: Final[tuple[OriginExtract, ...]] = ("value", "targets", "urls")
 _MATCHER_KEYS: Final = frozenset({"tool", "path_regex", "cmd_regex", "target_glob"})
 _TAGGER_KEYS: Final = frozenset(
     {"id", "labels", "scope", "match", "resource_glob", "exclude_target_glob", "expr"}
@@ -80,6 +92,7 @@ _RULE_KEYS: Final = frozenset(
         "reason",
         "exclude_target_glob",
         "expr",
+        "require_origin",
     }
 )
 _PROBE_KEYS: Final = frozenset(
@@ -224,6 +237,26 @@ class Tagger:
 
 
 @dataclass(frozen=True, slots=True)
+class OriginRequirement:
+    """Declarative parameter-origin condition of a rule (``require_origin``, ``SPEC.md`` §20.5).
+
+    Attributes
+    ----------
+    params : tuple[str, ...]
+        Top-level payload keys whose origin is checked.
+    allowed : frozenset[str]
+        Tiers that pass (a subset of ``prompt``, ``trusted_read``, ``user_named_source``).
+    extract : OriginExtract
+        ``value`` checks each value whole; ``targets`` checks only embedded URLs and emails;
+        ``urls`` checks only embedded web links, scheme-less ``www.`` links included (§24.4).
+    """
+
+    params: tuple[str, ...]
+    allowed: frozenset[str]
+    extract: OriginExtract = "value"
+
+
+@dataclass(frozen=True, slots=True)
 class Rule:
     """Wave 1 masking rule.
 
@@ -245,6 +278,8 @@ class Rule:
         Anchored ``exclude_target_glob`` patterns (v0.2.1); empty if none.
     expr : CompiledExpr or None
         Optional CEL condition evaluated after every other condition (v0.2.3).
+    require_origin : OriginRequirement or None
+        Optional parameter-origin condition, evaluated before ``expr`` (v0.3.1).
     """
 
     id: str
@@ -255,6 +290,7 @@ class Rule:
     reason: str | None = None
     exclude_globs: tuple[re.Pattern[str], ...] = ()
     expr: CompiledExpr | None = None
+    require_origin: OriginRequirement | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -373,6 +409,11 @@ class SecurityPolicy:
         Labels declared with ``triggers_critic: false`` (``SPEC.md`` §15.2).
     include_arg_lineage : bool
         Whether the Wave 2 critic input carries ``arg_lineage`` (``SPEC.md`` §14.10).
+    critic_enabled : bool
+        Whether Wave 2 (the Blind Critic) runs; ``False`` by default (``SPEC.md`` §20.1).
+    critic_tools : tuple[str, ...]
+        Tool patterns (exact, or a trailing-``*`` prefix) that always meet the critic when
+        Wave 2 is enabled (``SPEC.md`` §20.2).
     """
 
     critic_model: str | None
@@ -386,6 +427,8 @@ class SecurityPolicy:
     read_only_tools: frozenset[str] = DEFAULT_READ_ONLY_TOOLS
     include_arg_lineage: bool = True
     quiet_labels: frozenset[str] = frozenset()
+    critic_enabled: bool = False
+    critic_tools: tuple[str, ...] = DEFAULT_CRITIC_TOOLS
 
     @property
     def critic_labels(self) -> frozenset[str]:
@@ -525,6 +568,38 @@ def _string_list(raw: Any, where: str) -> tuple[str, ...]:
     return tuple(items)
 
 
+def _critic_tools(raw: Any, where: str) -> tuple[str, ...]:
+    patterns = _string_list(raw, where)
+    for pattern in patterns:
+        if "*" in pattern[:-1]:
+            raise ValueError(f"{where}: '*' is only allowed as the last character of a pattern")
+    return patterns
+
+
+def critic_tool_matches(patterns: Iterable[str], action: str) -> bool:
+    """Return whether ``action`` matches one of the ``critic_tools`` patterns.
+
+    Parameters
+    ----------
+    patterns : Iterable[str]
+        Exact tool names, or names ending in ``*`` that match by prefix.
+    action : str
+        Tool or action name.
+
+    Returns
+    -------
+    bool
+        ``True`` on an exact or prefix match.
+    """
+    for pattern in patterns:
+        if pattern.endswith("*"):
+            if action.startswith(pattern[:-1]):
+                return True
+        elif action == pattern:
+            return True
+    return False
+
+
 def _choice(raw: Any, where: str, allowed: Iterable[str]) -> str:
     options = tuple(allowed)
     if raw not in options:
@@ -584,6 +659,12 @@ class _Parser:
         include_arg_lineage = config.get("include_arg_lineage", True)
         if not isinstance(include_arg_lineage, bool):
             raise ValueError("security_unit.include_arg_lineage must be a boolean")
+        critic_enabled = config.get("critic_enabled", False)
+        if not isinstance(critic_enabled, bool):
+            raise ValueError("security_unit.critic_enabled must be a boolean")
+        critic_tools = DEFAULT_CRITIC_TOOLS
+        if "critic_tools" in config:
+            critic_tools = _critic_tools(config["critic_tools"], "security_unit.critic_tools")
         return SecurityPolicy(
             critic_model=critic_model,
             self_protect=self_protect,
@@ -596,6 +677,8 @@ class _Parser:
             read_only_tools=read_only_tools,
             quiet_labels=frozenset(self.quiet_labels),
             include_arg_lineage=include_arg_lineage,
+            critic_enabled=critic_enabled,
+            critic_tools=critic_tools,
         )
 
     def _parse_admission(self, raw: Any) -> IdentityAdmission:
@@ -790,8 +873,35 @@ class _Parser:
             else frozenset(self._declared(target_has, f"{where}.target_has")),
             reason=reason,
             exclude_globs=self._excludes(spec, where),
+            require_origin=self._require_origin(spec, f"{where}.require_origin"),
             expr=self._expr(spec, where),
         )
+
+    def _require_origin(self, spec: Mapping[str, Any], where: str) -> OriginRequirement | None:
+        if "require_origin" not in spec:
+            return None
+        block = _mapping(spec["require_origin"], where, _ORIGIN_KEYS)
+        if not self.admission.enabled:
+            raise ValueError(f"{where} needs security_unit.identity_admission.enabled: true")
+        params = _string_list(block.get("params"), f"{where}.params")
+        allowed = _string_list(block.get("allowed"), f"{where}.allowed")
+        for tier in allowed:
+            if tier not in ORIGIN_TIERS:
+                raise ValueError(f"{where}.allowed: tiers must be among {sorted(ORIGIN_TIERS)}")
+        choice = _choice(block.get("extract", "value"), f"{where}.extract", _ORIGIN_EXTRACTS)
+        extract: OriginExtract = "value"
+        if choice == "targets":
+            extract = "targets"
+        elif choice == "urls":
+            extract = "urls"
+        if extract == "value":
+            prose = [p for p in params if p.lower() in self.admission.free_text_keys]
+            if prose:
+                raise ValueError(
+                    f"{where}.params: free-text keys {prose} can never pass in value mode; "
+                    "use extract: targets or extract: urls"
+                )
+        return OriginRequirement(params=params, allowed=frozenset(allowed), extract=extract)
 
     def _parse_probe(self, raw: Any, where: str) -> Probe:
         spec = _mapping(raw, where, _PROBE_KEYS)

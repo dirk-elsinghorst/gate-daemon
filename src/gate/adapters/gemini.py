@@ -1,8 +1,9 @@
-"""Gemini CLI hook adapter (``BeforeTool`` / ``AfterTool`` over HTTP, ``SPEC.md`` §18.4).
+"""Gemini CLI hook adapter (``BeforeTool`` / ``AfterTool`` / ``BeforeAgent``, ``SPEC.md`` §18.4).
 
 Gemini CLI runs command hooks that pipe the hook's JSON input to the daemon (e.g. with ``curl``).
 ``BeforeTool`` becomes a ``pre_action`` event; ``AfterTool`` records the post-action ledger entry.
 ``BeforeTool`` has no native ``ask`` decision, so ``ASK`` fails closed as an opaque ``deny``.
+``BeforeAgent`` admits each typed prompt into node 0 and always allows it (``SPEC.md`` §20.3).
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ __all__ = [
     "DEFAULT_SESSION",
     "GEMINI_ACTOR",
     "GeminiHookInput",
+    "GeminiPromptInput",
     "OPAQUE_DENY_REASON",
     "create_gemini_router",
     "to_before_tool_response",
@@ -44,6 +46,16 @@ class GeminiHookInput(BaseModel):
     mcp_context: Any = None
     cwd: str | None = None
     tool_response: Any = None
+
+
+class GeminiPromptInput(BaseModel):
+    """Subset of the Gemini CLI ``BeforeAgent`` hook input consumed by GATE."""
+
+    model_config = ConfigDict(extra="allow")
+
+    session_id: str | None = None
+    prompt: Any = None
+    hook_event_name: str | None = None
 
 
 def to_gate_event(hook: GeminiHookInput, stage: HookStage) -> GateEvent:
@@ -85,9 +97,10 @@ def to_before_tool_response(verdict: GateVerdict) -> dict[str, Any]:
     -------
     dict[str, Any]
         ``allow``; an opaque ``deny`` for ``DENY`` and ``ASK``; ``deny`` with
-        ``continue: false`` and the Loop Breaker message on ``ESCALATE``.
+        ``continue: false`` and the Loop Breaker message on ``ESCALATE``. A shadowed verdict
+        (``SPEC.md`` §21.1) answers ``allow``.
     """
-    if verdict.decision == "ALLOW":
+    if verdict.decision == "ALLOW" or verdict.shadow:
         return {"decision": "allow"}
     if verdict.decision == "ESCALATE":
         return {"decision": "deny", "continue": False, "reason": verdict.reason}
@@ -107,7 +120,8 @@ def create_gemini_router(scheduler: Scheduler) -> APIRouter:
     Returns
     -------
     APIRouter
-        Router exposing ``/hook/gemini/before-tool`` and ``/hook/gemini/after-tool``.
+        Router exposing ``/hook/gemini/before-tool``, ``/hook/gemini/after-tool`` and
+        ``/hook/gemini/before-agent``.
     """
     router = APIRouter(prefix="/hook/gemini", tags=["gemini-cli"])
 
@@ -125,6 +139,13 @@ def create_gemini_router(scheduler: Scheduler) -> APIRouter:
         spawn subprocesses or call PIPs.
         """
         scheduler.record_post_action(to_gate_event(hook, "post_action"))
+        return {"decision": "allow"}
+
+    @router.post("/before-agent")
+    def before_agent(hook: GeminiPromptInput) -> dict[str, Any]:
+        """Admit a ``BeforeAgent`` prompt turn; the prompt always proceeds."""
+        prompt = hook.prompt if isinstance(hook.prompt, str) else None
+        scheduler.admit_prompt_turn(hook.session_id or DEFAULT_SESSION, prompt)
         return {"decision": "allow"}
 
     return router

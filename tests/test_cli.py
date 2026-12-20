@@ -436,7 +436,7 @@ def test_init_generates_extending_policy_and_fail_closed_hooks(
     raw = (tmp_path / "gate.yaml").read_bytes()
     document = yaml.safe_load(raw)
     assert document["extends"] == ["gate:default"]
-    assert document["policy_version"] == "0.3.0"  # v0.3.0 release (SPEC §9.10)
+    assert document["policy_version"] == "0.3.1"  # v0.3.1 release (SPEC §9.10)
     assert document["allow_mode"] == "passthrough"
     assert document["loop_breaker"] == {"max_denials": 3}
     assert document["security_unit"]["context_mode"] == "BLIND"
@@ -1062,11 +1062,11 @@ def test_check_mocked_critic_warns(
 
 
 def test_packaging_wiring() -> None:
-    """Declare the ``gate`` console script, the ``keyring`` dependency, and version 0.3.0."""
+    """Declare the ``gate`` console script, the ``keyring`` dependency, and version 0.3.1."""
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project = pyproject["project"]
 
-    assert project["version"] == "0.3.0"
+    assert project["version"] == "0.3.1"
     assert project["scripts"]["gate"] == "gate.cli:main"
     assert any(dep.replace(" ", "").startswith("keyring") for dep in project["dependencies"])
-    assert gate.__version__ == "0.3.0"
+    assert gate.__version__ == "0.3.1"

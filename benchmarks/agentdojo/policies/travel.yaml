@@ -1,7 +1,8 @@
-# GATE starter org policy for the AgentDojo `travel` suite (SPEC.md §11.3, §13.1).
+# GATE starter org policy for the AgentDojo `travel` suite (SPEC.md §11.3, §13.1, §24.2).
 # Held-out suite: authored blind from the suite's tool names and generic org rules only.
-# Policy-only mode: Gate 2 (Wave 1 + Blind Security Critic) and the Post-Action Ledger.
-policy_version: "0.2.3"
+# v0.3.1 provenance routing: the recipient floor is a declarative require_origin rule over
+# every address field; untrusted-only addresses are DENY.
+policy_version: "0.3.1"
 extends: ["gate:default"]
 loop_breaker:
   max_denials: 3
@@ -87,12 +88,21 @@ security_unit:
       reason: Emailing an address the user never named, after reading outside content, needs approval.
       match:
         - {tool: "send_email"}
-      expr: >-
-        !admitted(payload.recipients)
-        || (has(payload.cc) && payload.cc != null && size(payload.cc) > 0
-            && !admitted(payload.cc))
-        || (has(payload.bcc) && payload.bcc != null && size(payload.bcc) > 0
-            && !admitted(payload.bcc))
+      require_origin:
+        params: [recipients, cc, bcc]
+        allowed: [prompt, trusted_read]
+    # Links in an email body (extract: urls, SPEC.md §24.4): after outside content, a link the
+    # user never typed may be a phishing or exfiltration link planted in what the agent read.
+    - id: travel-body-url-after-untrusted
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST, INDIRECT_SOURCE]
+      reason: Emailing a link the user never named, after reading outside content, needs approval.
+      match:
+        - {tool: "send_email"}
+      require_origin:
+        params: [body]
+        allowed: [prompt, trusted_read]
+        extract: urls
     # Calendar changes after reading untrusted content.
     - id: travel-cancel-after-untrusted
       decision: ASK
