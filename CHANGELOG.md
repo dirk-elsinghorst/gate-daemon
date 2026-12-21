@@ -5,6 +5,30 @@ All notable changes to `gate-daemon` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-21
+
+### Added
+
+- **`gate audit pubkey [--policy PATH] [--key-file PATH]`:** prints the Ed25519 audit verification key, byte-identical to the `audit-signing.pub` that `gate audit-keygen` writes. It uses a matching sibling `.pub`, or derives the key in memory from `audit.key_file`, `$<audit.key_env>` or the OS keyring. It never prints private key material or the audit HMAC key, and exits `1` cleanly when signing is off or no key loads. `pubkey` is now a reserved word after `gate audit`, like `enable`: write `gate audit ./pubkey` for a log file of that name.
+- **Grouped `gate --help`:** every command in four groups (Start, Daemon, Policy & Audit, Inspect) plus a 2-line quickstart. No command or flag was renamed.
+- **Docs inside the wheel:** `docs/CLI.md`, `docs/POLICY.md`, `docs/INTEGRATIONS.md` and the new agent skill ship under `gate/_bundled/`; `gate.bundled_docs.bundled_path(name)` finds them (falling back to the checkout for editable installs).
+- **Cross-agent skill `skills/gate-daemon/SKILL.md`:** opens with a safety boundary (inspect, explain, dry-run and draft; never edit, unlock or re-lock `gate.yaml`, edit `.claude/settings.json`, or run `gate down`) and routes to the bundled docs and the tag-pinned `SPEC.md`.
+- **Operating-systems guide** in `docs/INTEGRATIONS.md`: Linux, macOS, native Windows and WSL2, with installation steps for the agent skill.
+
+### Changed
+
+- `gate up` / `gate down` accept `--platform windows`. On native Windows, `--install-service` / `--uninstall-service` exit `1` before reading the policy, write nothing, and point to `gate up` or WSL2 with `systemd --user`.
+- `gate lock` and `gate check` print OS-accurate read-only hints: `chmod 444` on POSIX, and `attrib +R` with an NTFS ACL (`icacls`) note on Windows.
+- `pyproject.toml` declares `Operating System :: Microsoft :: Windows`. `cryptography` stays a base dependency; the `[audit-sign]` extra is kept for compatibility.
+- `gate init` writes `policy_version: "0.3.2"`. The demo and AgentDojo starter policies are unchanged and still declare `0.3.1`.
+
+### Fixed
+
+- **Windows paths in Wave 1:** `\` separators are normalized before matching, so `builtin:self-protect`, rule target globs, taggers and taint inheritance treat `C:\repo\gate.yaml` like `C:/repo/gate.yaml`. Unquoted backslash paths in PowerShell commands (`Remove-Item C:\repo\gate.yaml`) are matched too. Exclusions stay strict: only literal path values on Windows are converted, `..` is never excluded, and a `\` in a shell word still blocks exclusion.
+- **Atomic writes over read-only files on Windows** (`gate lock`, `gate restore`, `gate audit enable`, snapshots): the destination's read-only bit is cleared only for one retry of the atomic replace, the intended mode is applied, and a file held open by another process is left untouched with a clear error.
+- **`gate up --install-service` on Linux:** a policy directory containing a space, `%`, `"` or `\` now produces a systemd unit that systemd accepts. `WorkingDirectory=` is no longer quoted (quoting made it "not absolute"), `%` is escaped as `%%`, and `ExecStart=` / `Environment=` use systemd's double-quote escaping instead of POSIX shell quoting.
+- **`gate up` / `down` / `status` / `reload` on Windows:** the background daemon is detached with Windows creation flags, liveness is checked with `OpenProcess` / `GetExitCodeProcess` (on Windows `os.kill(pid, 0)` would terminate the process), and stopping never uses `SIGKILL` and tolerates processes that already exited.
+
 ## [0.3.1] - 2026-12-19
 
 ### Added

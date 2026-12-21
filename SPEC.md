@@ -766,6 +766,11 @@ v0.1 → v0.2.0 mapping (as applied to the shipped `gate.yaml`):
   `policy_version: "0.3.1"` (`gate.templates.POLICY_VERSION`). The demo and benchmark starter
   policies declare `policy_version: "0.3.1"`. This supersedes the v0.3.0 bullet; the v0.3.1
   contracts are §20–§24.
+- **v0.3.2:** `pyproject.toml` `version = "0.3.2"`, `gate.__version__ == "0.3.2"`,
+  `.claude-plugin/plugin.json` `version` `"0.3.2"`, and `gate init` writes
+  `policy_version: "0.3.2"` (`gate.templates.POLICY_VERSION`). The demo and benchmark starter
+  policies are unchanged and keep `policy_version: "0.3.1"`. This supersedes the v0.3.1 bullet;
+  the v0.3.2 contracts are §25.
 
 ### 9.11 Ancestor-directory inheritance of dynamic resource labels
 - **Rule:** the labels of a target (§7.3) gain a third source. A target also carries the `resource_labels` of every ledger entry whose `resource` it **contains** as a proper ancestor directory. Archiving, copying or moving `notes/` or `.` therefore acts on the labeled `notes/q4_meeting_notes.md`.
@@ -2504,7 +2509,8 @@ All templates are valid under `parse_config` + `SecurityPolicy.from_config`. The
   [Install]
   WantedBy=default.target
   ```
-  An `Environment=` value that contains whitespace is written as `Environment="KEY=value"`. The
+  An `Environment=` value that contains whitespace is written as `Environment="KEY=value"` (v0.3.2
+  escaping rules: §25.3). The
   commands are `systemctl --user daemon-reload`, then `systemctl --user enable --now
   gate-daemon.service`.
 - **macOS:** `~/Library/LaunchAgents/org.gate-framework.gate-daemon.plist`, a valid XML plist:
@@ -2882,3 +2888,211 @@ channels or links written inside it.
   - URL shorteners, which pass if the user typed them;
   - defanged links (`evil[.]com`);
   - encoded or obfuscated text.
+
+## 25. v0.3.2: Cross-OS Hardening & Agent-Ready Onboarding
+
+v0.3.2 makes the published wheel behave the same on Linux, macOS and Windows, and makes it easy
+for both people and coding agents to pick up. It adds no new trust boundary and loosens none:
+every change below either keeps a decision identical on POSIX or makes it stricter. The package
+version is `0.3.2` (§9.10). Tests:
+`tests/test_v032.py`, plus every earlier suite unchanged.
+
+**Platform detection.** "On Windows" means `sys.platform == "win32"`. Every Windows branch below
+is chosen through an explicit `platform` argument (defaulting to `sys.platform`) or a
+`PermissionError`, never by patching `os.name`, so it is unit-testable on any OS.
+
+### 25.1 Windows path normalization (`gate.targets`)
+- **Literal path values** (`file_path`, `path`, `notebook_path`; see `payload_path`) are paths,
+  not shell words. For matching, their `\` separators become `/` on every OS, so
+  `C:\repo\gate.yaml` matches exactly like `C:/repo/gate.yaml`.
+- **Matching normalizes every target.** `normalize_target` converts `\` to `/` before
+  `posixpath.normpath`. This feeds `event_targets`, `glob_matches` (and so
+  `builtin:self-protect`, rule target globs and tagger resource globs), `paths_related`,
+  `directory_contains` and `glob_target_matches`. Extra matches only ever feed `ASK` / `DENY`,
+  so this direction is safe even for shell words.
+- **`builtin:self-protect`** denies writes to drive-letter and UNC-style paths in either
+  separator style, e.g. `C:\repo\.claude\settings.json`, `C:\repo\gate.yaml`,
+  `C:\repo\.gate.lock` and `C:\repo\src\gate\main.py` (via the segment-suffix match of §7.5).
+- **Exclusions stay strict** (§8.1, the loosening direction):
+  - On Windows only, a literal path value is checked for excludability after `\` → `/`. So
+    `dist\old.js` against `exclude_target_glob: ["dist/**"]` is excluded, while
+    `dist\..\src\app.py` (a `..` segment after conversion) is never excluded.
+  - On POSIX, `\` is a legal file-name character, so a literal path value containing `\` stays
+    non-excludable. Otherwise a root-level file named `dist\x` could escape a rule that
+    excludes `dist/**`.
+  - Shell **command words** are unchanged. POSIX `shlex` already consumes unquoted `\`
+    escapes, and any `\` left in a command word (quoted or escaped) still marks it as shell
+    syntax, so it is never excluded. `$`, `` ` ``, `{}`, `[]`, `*`, `?`, `~` and `..` keep
+    their §8.1 meaning.
+- **Literal backslash words.** Shells such as PowerShell keep an unquoted `\`, which POSIX
+  `shlex` consumes (`C:\repo\gate.yaml` → `C:repogate.yaml`). `event_targets` therefore also
+  adds every whitespace-split command word that contains `\` (outer quotes and `();|&<>`
+  stripped, `--opt=value` / `KEY=value` reduced to the value). So
+  `Remove-Item C:\repo\gate.yaml` hits `builtin:self-protect`. These extra targets only feed
+  matching. `operand_words`, and so every exclusion, never sees them.
+- Taint inheritance (§9.11) follows the same normalization: `C:\repo\notes\a.txt` and
+  `notes/a.txt` are related, and `notes\*` covers `notes/a.txt`.
+
+### 25.2 Windows-safe atomic replacement (`gate.fsutil`, `gate.policy_files`)
+- `atomic_write(path, data, mode)` keeps its contract (temp file in the same directory,
+  `os.chmod(tmp, mode)`, `os.replace`). The first `os.replace` is attempted as before, so POSIX
+  behaviour is unchanged.
+- **Read-only destination.** If that `os.replace` raises `PermissionError` while `path` exists
+  without `stat.S_IWRITE` (Windows refuses to replace a read-only file), `atomic_write`:
+  1. adds `stat.S_IWRITE` to the destination's mode, immediately before a single retry of
+     `os.replace`;
+  2. leaves the destination with exactly `mode` after a successful retry (the temp file already
+     carries it).
+- **Retry failure** (for example `WinError 5` because another process holds the file open):
+  the destination's original mode bits are restored, its bytes are untouched, the temp file is
+  removed, and a `PermissionError` is raised whose message names the path and says that another
+  process may hold it open. No other error is swallowed.
+- `gate lock`, `gate restore`, `gate audit enable` and snapshot writes (§22.3, §22.6) inherit
+  this through `atomic_write`; none of them chmods anything itself.
+
+### 25.3 Windows-safe service lifecycle (`gate.service`, `gate.cli_service`)
+- **`PopenSpawner(platform=None)`** (`platform` defaults to `sys.platform`; no-argument
+  construction is unchanged).
+  - **`spawn` on Windows** passes `creationflags=CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS`
+    (`gate.service.CREATE_NEW_PROCESS_GROUP = 0x00000200`,
+    `gate.service.DETACHED_PROCESS = 0x00000008`) and does not pass `start_new_session`. POSIX
+    keeps `start_new_session=True`.
+  - **`alive` on Windows** returns `gate.service.windows_process_alive(pid)` and calls neither
+    `os.kill` nor `os.waitpid`. On Windows `os.kill` does not probe, it terminates.
+    `windows_process_alive` uses `ctypes`: `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`, then
+    `GetExitCodeProcess(...) == STILL_ACTIVE` (`259`), then `CloseHandle`. A process that cannot
+    be opened is not alive, except that an access-denied error counts as alive.
+  - **`terminate` on Windows** calls `os.kill(pid, signal.SIGTERM)` (`TerminateProcess`, already
+    forceful) once, and treats any `OSError` from it as "already gone". It then polls `alive`
+    until `timeout_s` and returns. It never references `signal.SIGKILL`, which does not exist
+    on Windows. POSIX keeps `SIGTERM` → `SIGKILL`.
+- **`gate up --install-service` and `gate down --uninstall-service` on Windows.** `--platform`
+  accepts `windows` (superseding §22.5, where it was a usage error), and
+  `sys.platform == "win32"` auto-detects it. Either way the command:
+  - exits `1` before resolving or validating the policy;
+  - writes nothing and runs no service-manager command;
+  - prints one actionable message to `stderr` that names `gate up` (foreground or background
+    daemon, no service) and WSL2 with `systemd --user`;
+  - never raises a traceback.
+
+  Other unsupported platforms keep the §22.5 message.
+- **systemd unit escaping** (`gate.service.systemd_unit`, any OS; supersedes the §22.5 quoting).
+  The unit must parse under systemd's own rules, not POSIX shell rules:
+  - `%` is written as `%%` everywhere, so systemd never expands a unit specifier.
+  - `WorkingDirectory=` is written verbatim (after `%%`), never quoted: systemd reads the rest
+    of the line and rejects a quoted directory as not absolute.
+  - `ExecStart=` words and `Environment=` assignments that contain only
+    `A-Z a-z 0-9 _ . / : @ + = , -` are written as-is, so plain POSIX paths are unchanged.
+    Any other word is wrapped in double quotes with `\` written as `\\` and `"` as `\"`,
+    because systemd applies C escapes even inside quotes (a Windows-style `C:\x\python.exe`
+    becomes `"C:\\x\\python.exe"`).
+  - In `ExecStart=`, `$` is written as `$$` in arguments only; systemd never expands it in the
+    executable path.
+- **Read-only hints per OS** (`gate lock` via `gate.fsutil.readonly_hint(paths, platform=None)`,
+  `gate check`):
+  - POSIX: unchanged (`chmod 444 <policy> <lockfile>`).
+  - Windows: `gate lock` prints `attrib +R <policy> <lockfile>` instead of `chmod 444`, plus one
+    line saying that the read-only attribute does not isolate users and that NTFS ACLs
+    (`icacls`) are needed for that.
+  - Windows: the `gate check` `writable` warning suggests `attrib +R`.
+  - Neither command ever claims on Windows that POSIX `0444` / `0600` modes enforce multi-user
+    isolation.
+
+### 25.4 Grouped `gate --help`
+- `gate --help` (and `gate -h`) prints the usage line, then every top-level command once, in
+  four groups whose heading lines are exactly `Start:`, `Daemon:`, `Policy & Audit:` and
+  `Inspect:`:
+  - **Start:** `demo`, `init`, `config`;
+  - **Daemon:** `up`, `down`, `status`, `reload`;
+  - **Policy & Audit:** `lock`, `restore`, `policy`, `audit`, `audit-keygen`, `verify-audit`;
+  - **Inspect:** `check`, `explain`, `trace`.
+- Each command line shows the command name and its existing one-line help.
+- The output ends with a 2-line quickstart footer. Its first line starts with `Quickstart:` and
+  names `gate demo`; its second line names `gate init` and `gate up --shadow`.
+- No command, nested command or flag is renamed or removed. `gate.cli._parser()` stays a plain
+  `argparse` tree (the §23.3 docs sync check walks it), and subcommand help (`gate up --help`)
+  is unchanged.
+
+### 25.5 `gate audit pubkey`
+- `pubkey` becomes a reserved word after `gate audit`, alongside `enable` (§22.3). A log file
+  literally named `pubkey` is written `./pubkey` (`gate audit ./pubkey` still summarizes it).
+  `gate.cli._audit_pubkey_parser()` builds its parser, and `docs/CLI.md` documents it under a
+  `gate audit pubkey` heading (§23.3).
+- **Usage:** `gate audit pubkey [--policy PATH] [--key-file PATH]`. `--policy` resolves like
+  `gate audit enable` (§22.4: explicit, `$GATE_CONFIG`, `./gate.yaml`, config dir).
+- **Key source**, in order:
+  1. `--key-file PATH`: that PEM Ed25519 private key file. The policy is not consulted.
+  2. Otherwise the policy's effective audit configuration, as the daemon computes it:
+     `audit.sign: true`, or `GATE_AUDIT_SIGN` set. Signing must be enabled. The key comes from
+     `audit.key_file`, else `$<audit.key_env>`, else the keyring entry
+     `gate-daemon/audit-signing-key`, as in `gate.audit.load_signer` (§19.3).
+- **Output.** `stdout` receives exactly the public key in the format that `gate audit-keygen`
+  writes to `audit-signing.pub`: SubjectPublicKeyInfo PEM, byte-identical. Exit code `0`.
+  - When the key comes from a file and a sibling `.pub` exists (`key_file.with_suffix(".pub")`,
+    e.g. `audit-signing.pub`), that file's bytes are printed if it holds the public half of
+    the loaded key.
+  - Otherwise the key is derived in memory from the private key, and a stale sibling is named
+    in one `stderr` warning and ignored.
+- **Never a secret.** Private key bytes, any PEM private block, the audit HMAC key
+  (`GATE_AUDIT_HMAC_KEY` or the keyring entry) and API keys never reach `stdout`, `stderr` or
+  the log. Error messages name only the source (`audit.key_file`, the variable name or the
+  keyring entry) and the exception type, as in §19.3.
+- **Failures.** The command exits `1` with one clear `stderr` message, and prints nothing to
+  `stdout`, when:
+  - the policy is unreadable or invalid;
+  - signing is disabled and no `--key-file` was given;
+  - no key is found, the key file is unreadable, or the key is not an unencrypted Ed25519 PEM.
+
+### 25.6 Wheel-bundled docs and the cross-agent `SKILL.md`
+- **Bundling, without duplicated files.** `pyproject.toml` maps, under
+  `[tool.hatch.build.targets.wheel.force-include]`:
+  - `docs/CLI.md` → `gate/_bundled/docs/CLI.md`;
+  - `docs/POLICY.md` → `gate/_bundled/docs/POLICY.md`;
+  - `docs/INTEGRATIONS.md` → `gate/_bundled/docs/INTEGRATIONS.md`;
+  - `skills/gate-daemon/SKILL.md` → `gate/_bundled/skills/gate-daemon/SKILL.md`.
+
+  No copy of these files is committed under `src/gate/`.
+- **`gate.bundled_docs`** (stdlib only):
+  - `BUNDLED_FILES` is the tuple of those 4 source paths;
+  - `bundled_path(name)` returns a readable `Path` for one of them. It uses
+    `importlib.resources.files("gate") / "_bundled" / name` in an installed wheel, and falls
+    back to the source checkout (editable installs). Any other name, including a traversal such
+    as `../pyproject.toml`, raises `ValueError`.
+
+  The CLI's top-level command list is unchanged; no new command is added for this.
+- **`skills/gate-daemon/SKILL.md`** is a cross-agent skill of at most 150 lines.
+  - **Frontmatter.** It opens with YAML frontmatter between `---` lines that parses to a mapping
+    with `name: gate-daemon` and a `description` string.
+    - The description is at most 1024 characters and trigger-rich: it names `gate.yaml`,
+      policy, audit and hooks use cases.
+    - The description never contains the reserved vendor words `anthropic` or `claude` (any
+      case).
+  - **Safety boundary.** The first `##` section (its heading contains `Safety`) follows at
+    most a title and a one-line intro (5 non-blank lines). The agent may inspect, explain and
+    dry-run (`gate explain`, `gate check`, `gate policy show`, `gate status`), and draft
+    commands for a human. It must not:
+    - edit, unlock or re-lock an existing `gate.yaml` (`gate lock`);
+    - edit `.claude/settings.json`;
+    - run `gate down`.
+  - **Routing table** (progressive disclosure): it points to the three wheel-bundled
+    `docs/CLI.md`, `docs/POLICY.md` and `docs/INTEGRATIONS.md`, and to the tag-pinned
+    `https://github.com/dirk-elsinghorst/gate-daemon/blob/v<version>/SPEC.md`, where
+    `<version>` equals `pyproject.toml`'s version (`0.3.2` after the release bump).
+  - **Mirror hygiene** (§23.3) applies to it.
+- **Docs.** The docs state the supported OSes honestly. Linux and macOS are fully supported.
+  Native Windows supports the daemon, hooks and CLI but not `--install-service`; WSL2 is the
+  recommended Windows path. The docs also say that `cryptography` is a base dependency (the
+  `audit-sign` extra is kept only for compatibility).
+
+### 25.7 Pinned v0.3.2 API surface
+- CLI: `gate audit pubkey [--policy] [--key-file]` (exit `0` / `1`); `gate up` / `gate down`
+  `--platform linux|darwin|windows`; grouped `gate --help`.
+- `gate.targets.normalize_target` (`\` → `/`); `gate.fsutil.atomic_write` (read-only retry),
+  `gate.fsutil.readonly_hint`.
+- `gate.service`: `PopenSpawner(platform=None)`, `windows_process_alive`,
+  `CREATE_NEW_PROCESS_GROUP`, `DETACHED_PROCESS`.
+- `gate.cli._audit_pubkey_parser`, `gate.cli.HELP_GROUPS`; `gate.cli_init.cmd_audit_pubkey`;
+  `gate.audit.resolve_public_key(config, *, key_file=None, environ=None, keystore=None)`
+  → `(public_pem, warning | None)`.
+- `gate.bundled_docs`: `BUNDLED_FILES`, `bundled_path`.
+- Files: `skills/gate-daemon/SKILL.md`; `pyproject.toml` wheel `force-include`.

@@ -215,7 +215,9 @@ def test_signed_audit_round_trip(tmp_path: Path) -> None:
     """Each line is a DSSE envelope over an in-toto Statement v1; ``verify-audit`` passes."""
     audit_path, public = _signed_log(tmp_path)
     private = tmp_path / "keys" / "audit-signing.key"
-    assert private.stat().st_mode & 0o077 == 0
+    assert private.is_file()
+    if sys.platform != "win32":  # POSIX modes do not apply on NTFS
+        assert private.stat().st_mode & 0o077 == 0
     assert "PRIVATE KEY" not in public.read_text(encoding="utf-8")
 
     lines = audit_path.read_text(encoding="utf-8").splitlines()

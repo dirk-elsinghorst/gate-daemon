@@ -436,7 +436,7 @@ def test_init_generates_extending_policy_and_fail_closed_hooks(
     raw = (tmp_path / "gate.yaml").read_bytes()
     document = yaml.safe_load(raw)
     assert document["extends"] == ["gate:default"]
-    assert document["policy_version"] == "0.3.1"  # v0.3.1 release (SPEC §9.10)
+    assert document["policy_version"] == "0.3.2"  # v0.3.2 release (SPEC §9.10)
     assert document["allow_mode"] == "passthrough"
     assert document["loop_breaker"] == {"max_denials": 3}
     assert document["security_unit"]["context_mode"] == "BLIND"
@@ -565,7 +565,7 @@ def test_lock_writes_lockfile_and_hardening_hints(
         lockfile.read_text(encoding="utf-8")
         == json.dumps(expected, sort_keys=True, indent=2) + "\n"
     )
-    assert "chmod 444" in out
+    assert ("attrib +R" if sys.platform == "win32" else "chmod 444") in out  # SPEC §25.3
     assert f"GATE_POLICY_SHA256={digest}" in out
 
 
@@ -857,7 +857,9 @@ def test_check_healthy_project(capsys: pytest.CaptureFixture[str], project: Path
 
 def test_check_missing_lockfile_warns(capsys: pytest.CaptureFixture[str], project: Path) -> None:
     """Warn when no lockfile and no ``GATE_POLICY_SHA256`` exist."""
-    (project / ".gate.lock").unlink()
+    lockfile = project / ".gate.lock"
+    lockfile.chmod(lockfile.stat().st_mode | stat.S_IWRITE)  # Windows refuses read-only deletes
+    lockfile.unlink()
 
     code, statuses, _ = _check(capsys, project)
 
@@ -1062,11 +1064,11 @@ def test_check_mocked_critic_warns(
 
 
 def test_packaging_wiring() -> None:
-    """Declare the ``gate`` console script, the ``keyring`` dependency, and version 0.3.1."""
+    """Declare the ``gate`` console script, the ``keyring`` dependency, and version 0.3.2."""
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project = pyproject["project"]
 
-    assert project["version"] == "0.3.1"
+    assert project["version"] == "0.3.2"
     assert project["scripts"]["gate"] == "gate.cli:main"
     assert any(dep.replace(" ", "").startswith("keyring") for dep in project["dependencies"])
-    assert gate.__version__ == "0.3.1"
+    assert gate.__version__ == "0.3.2"

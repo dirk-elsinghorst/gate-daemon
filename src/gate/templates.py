@@ -12,7 +12,7 @@ from typing import Any, Final
 
 __all__ = ["DEFAULT_TEMPLATE", "POLICY_VERSION", "TEMPLATES", "starter_policy", "writes_hooks"]
 
-POLICY_VERSION: Final = "0.3.1"
+POLICY_VERSION: Final = "0.3.2"
 TEMPLATES: Final = ("coding", "coding-strict", "mcp-gateway")
 DEFAULT_TEMPLATE: Final = "coding"
 BUILD_DIRS: Final = ("build", "dist", "node_modules", "out", "target")
@@ -51,7 +51,7 @@ def _rm_rules(directory: Path | None) -> list[dict[str, Any]]:
         {
             "id": "rm-needs-approval",
             "decision": "ASK",
-            "exclude_target_glob": [*excludes, "/tmp/**"],
+            "exclude_target_glob": [*excludes, "/tmp/**"],  # noqa: S108  # a glob, not a temp file
             "match": [{"tool": "Bash", "cmd_regex": r"\brm\b"}],
         }
     ]

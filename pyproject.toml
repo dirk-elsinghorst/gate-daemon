@@ -1,6 +1,6 @@
 [project]
 name = "gate-daemon"
-version = "0.3.1"
+version = "0.3.2"
 description = "Transport-agnostic runtime governance daemon for autonomous AI agents (GATE v2.0)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -23,6 +23,7 @@ classifiers = [
     "Intended Audience :: System Administrators",
     "Operating System :: POSIX",
     "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.11",
@@ -81,6 +82,14 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/gate"]
+
+# Reference docs and the agent skill ship inside the wheel under gate/_bundled/ (SPEC.md §25.6);
+# read them with gate.bundled_docs.bundled_path(). No copy is kept under src/gate/.
+[tool.hatch.build.targets.wheel.force-include]
+"docs/CLI.md" = "gate/_bundled/docs/CLI.md"
+"docs/POLICY.md" = "gate/_bundled/docs/POLICY.md"
+"docs/INTEGRATIONS.md" = "gate/_bundled/docs/INTEGRATIONS.md"
+"skills/gate-daemon/SKILL.md" = "gate/_bundled/skills/gate-daemon/SKILL.md"
 
 [tool.mypy]
 python_version = "3.11"

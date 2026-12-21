@@ -40,7 +40,7 @@ import yaml
 
 from gate import audit, cli_init, cli_ops, cli_service, credentials, providers
 from gate.credentials import KeyringUnavailableError, KeyStore
-from gate.fsutil import atomic_write
+from gate.fsutil import atomic_write, readonly_hint
 from gate.main import (
     LOCKFILE_NAME,
     POLICY_DIGEST_ENV,
@@ -216,7 +216,8 @@ def _cmd_lock(args: argparse.Namespace, keystore: KeyStore | None) -> int:
     print(f"Wrote {lockfile} (sha256 {digest}).")
     print(f"Snapshot (read-only, for `gate restore`): {snapshot}")
     print("Harden the policy at the OS level:")
-    print(f"  chmod 444 {policy_path} {lockfile}")
+    for line in readonly_hint([policy_path, lockfile]):
+        print(f"  {line}")
     print(f"  export {POLICY_DIGEST_ENV}={digest}   # takes precedence over {LOCKFILE_NAME}")
     return EXIT_OK
 
@@ -285,7 +286,8 @@ def _check_hooks(path: Path) -> _Result:
 def _check_writable(paths: Sequence[Path]) -> _Result:
     writable = [str(p) for p in paths if p.exists() and p.stat().st_mode & 0o222]
     if writable:
-        return _Result("WARN", f"writable: {', '.join(writable)}; run `chmod 444` on them")
+        command = "attrib +R" if sys.platform == "win32" else "chmod 444"
+        return _Result("WARN", f"writable: {', '.join(writable)}; run `{command}` on them")
     return _Result("OK", "policy and lockfile are read-only")
 
 
@@ -399,10 +401,46 @@ def _cmd_verify_audit(args: argparse.Namespace, keystore: KeyStore | None) -> in
 
 _Handler = Callable[[argparse.Namespace, KeyStore | None], int]
 
+#: ``gate --help`` groups (``SPEC.md`` §25.4); every top-level command appears exactly once.
+HELP_GROUPS: Final = (
+    ("Start", ("demo", "init", "config")),
+    ("Daemon", ("up", "down", "status", "reload")),
+    ("Policy & Audit", ("lock", "restore", "policy", "audit", "audit-keygen", "verify-audit")),
+    ("Inspect", ("check", "explain", "trace")),
+)
+HELP_FOOTER: Final = (
+    "Quickstart: gate demo                       # offline, zero-key tour",
+    "            gate init && gate up --shadow   # observe, then `gate lock` and enforce",
+)
+
+
+class _GroupedHelpParser(argparse.ArgumentParser):
+    """Root ``gate`` parser whose ``--help`` lists commands in groups (``SPEC.md`` §25.4)."""
+
+    def format_help(self) -> str:
+        """Return the usage line, the grouped command list and the quickstart footer."""
+        helps: dict[str, str] = {}
+        for action in self._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                for choice in action._choices_actions:
+                    helps[choice.dest] = choice.help or ""
+        width = max(len(name) for name in helps) + 2
+        lines = [self.format_usage().rstrip(), "", str(self.description), ""]
+        for heading, names in HELP_GROUPS:
+            lines.append(f"{heading}:")
+            lines.extend(f"  {name.ljust(width)}{helps[name]}".rstrip() for name in names)
+            lines.append("")
+        lines.append("Run `gate <command> --help` for a command's options.")
+        lines.append("")
+        lines.extend(HELP_FOOTER)
+        return "\n".join(lines) + "\n"
+
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="gate", description="gate-daemon command-line tools")
-    commands = parser.add_subparsers(dest="command", required=True)
+    parser = _GroupedHelpParser(prog="gate", description="gate-daemon command-line tools")
+    commands = parser.add_subparsers(
+        dest="command", required=True, metavar="<command>", parser_class=argparse.ArgumentParser
+    )
 
     config = commands.add_parser("config", help="Blind Critic provider settings")
     config_commands = config.add_subparsers(dest="config_command", required=True)
@@ -477,7 +515,9 @@ def _parser() -> argparse.ArgumentParser:
     show_policy.add_argument("--format", choices=("yaml", "json"), default="yaml")
     show_policy.set_defaults(handler=_cmd_policy_show)
 
-    audit_cmd = commands.add_parser("audit", help="summarize an audit.jsonl offline")
+    audit_cmd = commands.add_parser(
+        "audit", help="summarize an audit.jsonl offline; also `audit enable`, `audit pubkey`"
+    )
     audit_cmd.add_argument("audit_log")
     audit_cmd.add_argument("--shadow-report", action="store_true")
     audit_cmd.add_argument("--json", action="store_true")
@@ -497,13 +537,13 @@ def _parser() -> argparse.ArgumentParser:
     up.add_argument("--policy")
     up.add_argument("--wait", type=_seconds, default=15.0, metavar="SECONDS")
     up.add_argument("--install-service", action="store_true")
-    up.add_argument("--platform", choices=("linux", "darwin"))
+    up.add_argument("--platform", choices=("linux", "darwin", "windows"))
     up.add_argument("--dry-run", action="store_true")
     up.set_defaults(handler=_cmd_up)
 
     down = commands.add_parser("down", help="stop the background gate-daemon")
     down.add_argument("--uninstall-service", action="store_true")
-    down.add_argument("--platform", choices=("linux", "darwin"))
+    down.add_argument("--platform", choices=("linux", "darwin", "windows"))
     down.add_argument("--dry-run", action="store_true")
     down.set_defaults(handler=_cmd_down)
 
@@ -533,6 +573,16 @@ def _audit_enable_parser() -> argparse.ArgumentParser:
         prog="gate audit enable", description="one-command signed audit (SPEC.md §22.3)"
     )
     parser.add_argument("--policy")
+    return parser
+
+
+def _audit_pubkey_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="gate audit pubkey",
+        description="print the Ed25519 audit verification key (SPEC.md §25.5)",
+    )
+    parser.add_argument("--policy")
+    parser.add_argument("--key-file", help="private key file; overrides the policy")
     return parser
 
 
@@ -647,6 +697,9 @@ def main(
     if arguments[:2] == ["audit", "enable"]:  # reserved word (SPEC.md §22.3)
         enable = _audit_enable_parser().parse_args(arguments[2:])
         return cli_init.cmd_audit_enable(enable.policy, keystore)
+    if arguments[:2] == ["audit", "pubkey"]:  # reserved word (SPEC.md §25.5)
+        pubkey = _audit_pubkey_parser().parse_args(arguments[2:])
+        return cli_init.cmd_audit_pubkey(pubkey.policy, pubkey.key_file, keystore)
     parser = _parser()
     args = parser.parse_args(arguments)
     if args.command == "config" and args.config_command == "set":

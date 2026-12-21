@@ -1,6 +1,6 @@
 {
   "name": "gate-daemon",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "GATE runtime governance for Claude Code: fail-closed tool hooks and a fail-open prompt hook routed to a local gate-daemon (run `gate up`).",
   "license": "Apache-2.0",
   "keywords": [

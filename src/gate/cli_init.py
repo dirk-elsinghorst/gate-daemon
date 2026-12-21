@@ -1,9 +1,10 @@
-"""``gate init`` and ``gate audit enable`` (``SPEC.md`` §22.1-§22.3).
+"""``gate init``, ``gate audit enable`` and ``gate audit pubkey`` (``SPEC.md`` §22.1-§22.3, §25.5).
 
 ``gate init`` writes a starter policy from a template and merges GATE's Claude Code hooks
 into ``.claude/settings.json`` without touching anything else in it. ``gate audit enable``
-sets up signed, keyed audit logs in one step. The only secret this module ever prints is the
-documented headless ``export GATE_AUDIT_HMAC_KEY=...`` fallback.
+sets up signed, keyed audit logs in one step, and ``gate audit pubkey`` prints the matching
+verification key. The only secret this module ever prints is the documented headless
+``export GATE_AUDIT_HMAC_KEY=...`` fallback.
 """
 
 from __future__ import annotations
@@ -24,12 +25,19 @@ import yaml
 from gate import audit, credentials
 from gate.credentials import KeyringUnavailableError, KeyStore
 from gate.fsutil import atomic_write
-from gate.main import POLICY_DIGEST_ENV, parse_config
+from gate.main import AUDIT_SIGN_ENV, POLICY_DIGEST_ENV, parse_config
 from gate.policy_files import config_dir, lock_policy, resolve_policy
 from gate.templates import HEADERS, starter_policy, writes_hooks
 from gate.units.policy import SecurityPolicy
 
-__all__ = ["cmd_audit_enable", "cmd_init", "gate_hooks", "managed_settings", "merge_hooks"]
+__all__ = [
+    "cmd_audit_enable",
+    "cmd_audit_pubkey",
+    "cmd_init",
+    "gate_hooks",
+    "managed_settings",
+    "merge_hooks",
+]
 
 EXIT_OK: Final = 0
 EXIT_ERROR: Final = 1
@@ -383,4 +391,70 @@ def cmd_audit_enable(policy_arg: str | None, keystore: KeyStore | None) -> int:
     print(f"verify with: gate verify-audit audit.jsonl --public-key {public}")
     if os.environ.get(POLICY_DIGEST_ENV) is not None:
         print(f"export {POLICY_DIGEST_ENV}={digest}")
+    return EXIT_OK
+
+
+# --------------------------------------------------------------------------- audit pubkey
+
+_TRUE_VALUES: Final = frozenset({"1", "true", "yes", "on"})
+
+
+def _effective_audit_config(policy: Path) -> audit.AuditConfig:
+    """Return ``policy``'s audit block as the daemon applies it (``GATE_AUDIT_SIGN`` on top)."""
+    raw = policy.read_bytes()
+    try:
+        document = parse_config(raw, str(policy))
+    except yaml.YAMLError as exc:
+        raise ValueError(f"{policy} is not valid YAML ({type(exc).__name__})") from None
+    SecurityPolicy.from_config(document["security_unit"])
+    config = audit.AuditConfig.from_config(document.get("audit"))
+    if os.environ.get(AUDIT_SIGN_ENV, "").strip().lower() in _TRUE_VALUES:
+        config = config.model_copy(update={"sign": True})
+    return config
+
+
+def cmd_audit_pubkey(
+    policy_arg: str | None, key_file: str | None, keystore: KeyStore | None
+) -> int:
+    """Run ``gate audit pubkey`` (``SPEC.md`` §25.5); prints no secret.
+
+    Parameters
+    ----------
+    policy_arg : str or None
+        ``--policy`` (resolved as in §22.4); not read when ``key_file`` is given.
+    key_file : str or None
+        ``--key-file``: an explicit PEM Ed25519 private key file.
+    keystore : KeyStore or None
+        Keyring override.
+
+    Returns
+    -------
+    int
+        ``0`` once the public key is on ``stdout``; ``1`` (nothing on ``stdout``) if the policy
+        is unreadable or invalid, signing is disabled, or no valid key can be loaded.
+    """
+    if key_file is not None:
+        config = audit.AuditConfig()
+    else:
+        policy = resolve_policy(policy_arg)
+        try:
+            config = _effective_audit_config(policy)
+        except OSError as exc:
+            _err(f"cannot read {policy} ({type(exc).__name__})")
+            return EXIT_ERROR
+        except (ValueError, TypeError) as exc:
+            _err(f"invalid policy {policy}: {exc}")
+            return EXIT_ERROR
+    try:
+        public_pem, warning = audit.resolve_public_key(
+            config,
+            key_file=None if key_file is None else Path(key_file),
+            keystore=keystore,
+        )
+    except audit.AuditSigningError as exc:
+        _err(str(exc))
+        return EXIT_ERROR
+    if warning is not None:
+        _err(f"warning: {warning}")
+    sys.stdout.write(public_pem.decode("ascii"))
     return EXIT_OK

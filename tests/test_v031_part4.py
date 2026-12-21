@@ -27,6 +27,7 @@ import io
 import json
 import re
 import socket
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -91,6 +92,10 @@ def sealed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     """Run inside an empty cwd with no network, no keyring and no critic provider.
 
     Also sets ``GATE_CRITIC_ENABLED=1``, which the demo must ignore (§23.1).
+
+    Every outbound connection, ``create_connection`` and ``getaddrinfo`` is refused. The one
+    exception is a loopback ``connect`` on Windows: there ``socket.socketpair()`` (the asyncio
+    event loop's self-pipe) is emulated with a loopback listener and a ``connect``.
     """
     workdir = tmp_path / "cwd"
     workdir.mkdir()
@@ -101,6 +106,26 @@ def sealed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
         """Refuse every outbound connection."""
         raise AssertionError("gate demo opened a network connection")
 
+    real_connect = socket.socket.connect
+    real_connect_ex = socket.socket.connect_ex
+
+    def _self_pipe(address: Any) -> bool:
+        """Whether ``address`` is the Windows ``socketpair()`` loopback emulation."""
+        host = address[0] if isinstance(address, tuple) else None
+        return sys.platform == "win32" and host in ("127.0.0.1", "::1")
+
+    def guarded_connect(self: socket.socket, address: Any) -> None:
+        """Allow only the Windows ``socketpair()`` loopback; refuse everything else."""
+        if not _self_pipe(address):
+            no_network(address)
+        real_connect(self, address)
+
+    def guarded_connect_ex(self: socket.socket, address: Any) -> int:
+        """Allow only the Windows ``socketpair()`` loopback; refuse everything else."""
+        if not _self_pipe(address):
+            no_network(address)
+        return real_connect_ex(self, address)
+
     def no_provider(*args: Any, **kwargs: Any) -> Any:
         """Refuse critic provider resolution."""
         raise AssertionError("gate demo resolved a critic provider")
@@ -109,9 +134,10 @@ def sealed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
         """Hand out a keystore whose every call fails."""
         return UnavailableKeyStore()
 
-    monkeypatch.setattr(socket.socket, "connect", no_network)
-    monkeypatch.setattr(socket.socket, "connect_ex", no_network)
+    monkeypatch.setattr(socket.socket, "connect", guarded_connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", guarded_connect_ex)
     monkeypatch.setattr(socket, "create_connection", no_network)
+    monkeypatch.setattr(socket, "getaddrinfo", no_network)
     monkeypatch.setattr(
         importlib.import_module("gate.providers"), "resolve_from_environment", no_provider
     )

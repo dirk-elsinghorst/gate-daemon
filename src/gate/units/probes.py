@@ -84,7 +84,7 @@ def run_probe_process(argv: tuple[str, ...], data: bytes, timeout_ms: int) -> in
         The exit code, or ``None`` on timeout, OS error, or any other failure.
     """
     try:
-        completed = subprocess.run(
+        completed = subprocess.run(  # noqa: S603  # admin-locked argv, shell=False, data via stdin
             list(argv),
             input=data,
             stdout=subprocess.DEVNULL,

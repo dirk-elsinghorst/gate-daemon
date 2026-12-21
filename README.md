@@ -39,6 +39,10 @@ gate down && gate up          # or: gate up --install-service (systemd / launchd
 `gate explain --tool Bash --payload '{"command": "..."}'` answers "why was this denied?"
 offline, and `gate trace` streams live decisions with each argument's origin (never its value).
 
+**Platforms:** Linux and macOS fully. On native Windows the daemon, hooks and CLI work
+(`attrib +R` instead of `chmod 444`), but the always-on service and Claude Code sandboxing need
+WSL2 ([details](docs/INTEGRATIONS.md#operating-systems)).
+
 ## Where GATE sits: policy layer, not sandbox
 
 GATE decides whether a proposed call may run, tracks which data the agent has touched, and
@@ -99,8 +103,12 @@ lockdown → `gate restore` loop.
 | [`docs/CLI.md`](docs/CLI.md) | Every command, flag, exit code and environment variable |
 | [`docs/POLICY.md`](docs/POLICY.md) | Writing `gate.yaml`: safe storage, presets, labels, `require_origin`, CEL, probes, shadow rollout |
 | [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) | Claude Code (local, global, managed, cloud), Gemini CLI, MCP and self-hosted cloud, AuthZEN, OpenTelemetry, OS service |
+| [`skills/gate-daemon/SKILL.md`](skills/gate-daemon/SKILL.md) | Agent skill: lets coding agents inspect and explain GATE, never weaken it ([install](docs/INTEGRATIONS.md#agent-skill)) |
 | [`SPEC.md`](SPEC.md) | The full behavioral contract |
 | [`CHANGELOG.md`](CHANGELOG.md) | What changed in each release |
+
+The three guides and the skill also ship inside the wheel, matching your installed version:
+`python -c "from gate.bundled_docs import bundled_path; print(bundled_path('docs/CLI.md'))"`.
 
 Background and the GATE framework: <https://www.gate-framework.org>
 

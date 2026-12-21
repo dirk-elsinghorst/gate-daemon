@@ -12,6 +12,7 @@ default it listens on `http://127.0.0.1:8000`.
 | MCP gateways | `/ext-authz` | agentgateway `extAuthz` ([recipe](../recipes/agentgateway/)) |
 | AuthZEN PDP clients | `/access/v1/evaluation` | AuthZEN 1.0 / COAZ-MCP request shapes |
 | Observability | OTLP/HTTP spans | `gate-daemon[otel-otlp]` + `OTEL_EXPORTER_OTLP_ENDPOINT` |
+| Coding agents | `skills/gate-daemon/SKILL.md` | [agent skill](#agent-skill), installed by a human |
 
 ## Claude Code
 
@@ -73,6 +74,28 @@ uv tool install gate-daemon && gate up --policy gate.yaml
 
 Because the tool hooks fail closed, a session whose daemon is not running cannot run tools at
 all.
+
+## Agent skill
+
+`skills/gate-daemon/SKILL.md` teaches a coding agent to inspect, explain and dry-run
+gate-daemon (why a call was blocked, what a policy does), and to draft commands for you. It
+starts with a safety boundary: the agent must not edit, unlock or re-lock an existing
+`gate.yaml`, edit `.claude/settings.json`, or run `gate down`. It uses the standard skill
+format (YAML frontmatter with `name` and `description`), so any agent that reads skills can
+load it.
+
+The wheel ships a copy that matches your installed version. **You** install it, not the agent:
+
+```bash
+skill="$(python -c "from gate.bundled_docs import bundled_path; print(bundled_path('skills/gate-daemon/SKILL.md'))")"
+mkdir -p .claude/skills/gate-daemon && cp "$skill" .claude/skills/gate-daemon/SKILL.md   # Claude Code
+mkdir -p .agents/skills/gate-daemon && cp "$skill" .agents/skills/gate-daemon/SKILL.md   # other agents
+```
+
+Use `~/.claude/skills/gate-daemon/` for every project. `.claude/**` is covered by
+`builtin:self-protect`, so an agent under GATE cannot install, edit or remove the skill there.
+That is intended: the skill's boundary only holds if the agent cannot rewrite it. The same
+`bundled_path()` call returns `docs/CLI.md`, `docs/POLICY.md` and `docs/INTEGRATIONS.md`.
 
 ## Gemini CLI
 
@@ -215,3 +238,31 @@ gate down --uninstall-service                                         # disable 
   `--shadow`, `GATE_SHADOW_MODE`. No secret is ever written to it: keys stay in the OS keyring.
 - Installing validates the policy and its lock first. After editing the policy, re-lock it and
   run `gate reload`, or restart the service.
+- **Native Windows:** not supported. `--install-service` exits `1` and writes nothing. Run
+  `gate up` after each login, or run gate-daemon inside WSL2 with `systemd --user`.
+
+## Operating systems
+
+| | Linux | macOS | Native Windows | Windows + WSL2 |
+|---|---|---|---|---|
+| Daemon, `gate` CLI, Claude Code hooks | Yes | Yes | Yes | Yes |
+| `gate up` / `down` / `status` / `reload` | Yes | Yes | Yes | Yes |
+| `gate up --install-service` | systemd `--user` | launchd | No (use `gate up` or WSL2) | systemd `--user` |
+| Read-only policy | `chmod 444` | `chmod 444` | `attrib +R` (not isolation) | `chmod 444` |
+
+- **Claude Code on native Windows** runs `Bash` tool commands in Git Bash when it is installed,
+  and falls back to PowerShell otherwise. GATE's Claude Code hooks are HTTP hooks, so they work
+  either way. `builtin:self-protect` matches `C:\repo\gate.yaml` and `C:/repo/gate.yaml` alike,
+  including unquoted backslash paths in PowerShell commands.
+- **Gemini CLI** hooks above are POSIX shell one-liners (`curl`, `$(...)`). On native Windows,
+  run them under Git Bash or WSL2.
+- **Claude Code sandboxing and `systemd --user` need WSL2.** Native Windows has neither, so the
+  OS/network sandbox that GATE is designed to pair with is only available under WSL2 there.
+- **Read-only is not isolation on Windows.** `attrib +R gate.yaml .gate.lock` stops casual
+  edits, but any process running as you can clear it. To keep a policy out of an agent's
+  reach, give it an NTFS ACL that your agent's account cannot write (`icacls`). POSIX modes such
+  as `0444` / `0600` do not isolate users on NTFS. `gate lock` and `gate check` print the right
+  hint for each OS.
+- `cryptography` is a base dependency on every OS, so signed audit (`gate audit enable`,
+  `gate audit pubkey`, `gate verify-audit`) needs no extra. The `[audit-sign]` extra still
+  exists for older install commands.

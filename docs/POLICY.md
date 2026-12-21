@@ -86,6 +86,11 @@ Whichever you choose:
    gate check                 # every line OK
    ```
 
+   On Windows, use `attrib +R gate.yaml .gate.lock` instead. The read-only attribute is not
+   user isolation: any process running as you can clear it. Protect the policy with an NTFS
+   ACL (`icacls`) that the agent's account cannot write, or keep it under WSL2 with
+   `chmod 444`. See [Operating systems](INTEGRATIONS.md#operating-systems).
+
    For a service, also pin the digest in the daemon's environment with
    `export GATE_POLICY_SHA256=<digest>`. It takes precedence over `.gate.lock`.
 3. **Tampering is loud.** A daemon started on a policy that does not match its lock runs in
@@ -95,7 +100,12 @@ Whichever you choose:
    `0444`) and fails closed if the snapshot is missing or corrupt. Then run `gate reload`.
 
 After every intentional edit: `chmod 644 gate.yaml`, edit, `gate lock`, `chmod 444 gate.yaml
-.gate.lock`, `gate reload`.
+.gate.lock`, `gate reload`. On Windows, `gate restore` and `gate lock` replace a read-only file
+in place (the read-only bit is cleared only for the atomic swap). They fail cleanly, leaving the
+file untouched, if another program holds the file open.
+
+Agents should explain policies, not edit them. The [agent skill](INTEGRATIONS.md#agent-skill)
+gives coding agents exactly that boundary.
 
 ## Presets
 

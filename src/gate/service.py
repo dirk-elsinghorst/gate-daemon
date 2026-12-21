@@ -4,14 +4,19 @@
 manager except through them, so tests inject in-memory fakes. Run state lives in
 ``<config_dir>/run/gate-daemon.json`` and holds metadata only (pid, address, policy path,
 shadow flag, log path); unit files and plists hold no secrets either.
+
+On Windows (``sys.platform == "win32"``) ``PopenSpawner`` detaches with Windows creation
+flags, probes liveness with ``OpenProcess`` / ``GetExitCodeProcess`` (never ``os.kill``,
+which terminates there) and stops without ``SIGKILL`` (``SPEC.md`` §25.3).
 """
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import plistlib
-import shlex
+import re
 import signal
 import subprocess
 import sys
@@ -24,6 +29,8 @@ from typing import Any, Final, Protocol
 from gate.fsutil import atomic_write
 
 __all__ = [
+    "CREATE_NEW_PROCESS_GROUP",
+    "DETACHED_PROCESS",
     "LAUNCHD_LABEL",
     "LOG_FILE",
     "STATE_FILE",
@@ -42,6 +49,7 @@ __all__ = [
     "service_env",
     "systemd_unit",
     "systemd_unit_path",
+    "windows_process_alive",
     "write_state",
 ]
 
@@ -51,6 +59,11 @@ SYSTEMD_UNIT: Final = "gate-daemon.service"
 LAUNCHD_LABEL: Final = "org.gate-framework.gate-daemon"
 SHADOW_ENV: Final = "GATE_SHADOW_MODE"
 _POLL_S: Final = 0.05
+CREATE_NEW_PROCESS_GROUP: Final = 0x00000200
+DETACHED_PROCESS: Final = 0x00000008
+_PROCESS_QUERY_LIMITED_INFORMATION: Final = 0x1000
+_STILL_ACTIVE: Final = 259
+_ERROR_ACCESS_DENIED: Final = 5
 
 Runner = Callable[[Sequence[str]], int]
 
@@ -109,8 +122,59 @@ class Spawner(Protocol):
         ...
 
 
+def windows_process_alive(pid: int) -> bool:
+    """Return whether ``pid`` is running on Windows, without touching it (``SPEC.md`` §25.3).
+
+    Uses ``OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`` and
+    ``GetExitCodeProcess == STILL_ACTIVE``; the handle is always closed.
+
+    Parameters
+    ----------
+    pid : int
+        Process id.
+
+    Returns
+    -------
+    bool
+        ``True`` if the process is running, or exists but denies access to it.
+    """
+    win_dll: Any = getattr(ctypes, "WinDLL", None)
+    last_error: Any = getattr(ctypes, "get_last_error", None)
+    if win_dll is None or last_error is None:  # not on Windows
+        return False
+    from ctypes import wintypes  # Windows-only names; imported lazily
+
+    kernel32 = win_dll("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return bool(last_error() == _ERROR_ACCESS_DENIED)
+    try:
+        code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        return bool(code.value == _STILL_ACTIVE)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 class PopenSpawner:
-    """Default ``Spawner``: a detached ``subprocess.Popen`` in its own session."""
+    """Default ``Spawner``: a detached ``subprocess.Popen`` in its own session.
+
+    Parameters
+    ----------
+    platform : str or None
+        ``sys.platform`` value selecting the POSIX or Windows behaviour (default: the
+        running platform).
+    """
+
+    def __init__(self, platform: str | None = None) -> None:
+        self._windows = (platform if platform is not None else sys.platform) == "win32"
 
     def spawn(
         self, argv: Sequence[str], *, env: Mapping[str, str], cwd: Path, log_path: Path
@@ -134,15 +198,20 @@ class PopenSpawner:
             The child's pid.
         """
         log_path.parent.mkdir(parents=True, exist_ok=True)
+        detach: dict[str, Any] = (
+            {"creationflags": CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS}
+            if self._windows
+            else {"start_new_session": True}
+        )
         with log_path.open("ab") as log:
-            process = subprocess.Popen(
+            process = subprocess.Popen(  # noqa: S603  # fixed daemon argv, no shell
                 list(argv),
                 env=dict(env),
                 cwd=cwd,
                 stdin=subprocess.DEVNULL,
                 stdout=log,
                 stderr=subprocess.STDOUT,
-                start_new_session=True,
+                **detach,
             )
         return process.pid
 
@@ -159,6 +228,8 @@ class PopenSpawner:
         bool
             ``True`` if the process exists.
         """
+        if self._windows:
+            return windows_process_alive(pid)
         try:
             reaped, _ = os.waitpid(pid, os.WNOHANG)
             if reaped == pid:
@@ -183,6 +254,9 @@ class PopenSpawner:
         timeout_s : float
             Grace period.
         """
+        if self._windows:
+            self._terminate_windows(pid, timeout_s)
+            return
         try:
             os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
@@ -196,6 +270,16 @@ class PopenSpawner:
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
             return
+
+    def _terminate_windows(self, pid: int, timeout_s: float) -> None:
+        """``TerminateProcess`` once (already forceful), then wait up to ``timeout_s``."""
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:  # already gone, or never existed
+            return
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline and self.alive(pid):
+            time.sleep(_POLL_S)
 
 
 def run_command(argv: Sequence[str]) -> int:
@@ -212,7 +296,9 @@ def run_command(argv: Sequence[str]) -> int:
         Exit code; ``127`` if the program is not installed.
     """
     try:
-        return subprocess.run(list(argv), check=False).returncode
+        return subprocess.run(  # noqa: S603  # fixed systemctl/launchctl argv, no shell
+            list(argv), check=False
+        ).returncode
     except FileNotFoundError:
         return 127
 
@@ -291,8 +377,24 @@ def daemon_env(
     return env
 
 
-def _systemd_value(text: str) -> str:
-    return f'"{text}"' if any(char.isspace() for char in text) else text
+# Words made only of these characters need no systemd quoting (plain POSIX paths stay as-is).
+_SYSTEMD_SAFE: Final = re.compile(r"[A-Za-z0-9_./:@+=,-]+")
+
+
+def _systemd_specifiers(text: str) -> str:
+    """Escape ``%`` so systemd does not expand it as a unit specifier."""
+    return text.replace("%", "%%")
+
+
+def _systemd_quote(text: str) -> str:
+    r"""Quote one ``ExecStart`` word or ``Environment`` assignment for systemd.
+
+    systemd applies C-style escapes even inside quotes, so ``\`` and ``"`` are escaped inside
+    double quotes (POSIX shell quoting would turn ``a\b`` into a backspace).
+    """
+    if _SYSTEMD_SAFE.fullmatch(text):
+        return text
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def systemd_unit_path(home: Path) -> Path:
@@ -330,9 +432,12 @@ def systemd_unit(policy: Path, host: str, port: int, shadow: bool) -> str:
     str
         Unit file contents.
     """
-    exec_start = " ".join(shlex.quote(part) for part in daemon_argv())
+    argv = daemon_argv()
+    # ``$`` expands only in arguments, never in the executable path (systemd 255).
+    words = [argv[0], *(arg.replace("$", "$$") for arg in argv[1:])]
+    exec_start = " ".join(_systemd_quote(_systemd_specifiers(word)) for word in words)
     environment = [
-        f"Environment={_systemd_value(f'{key}={value}')}"
+        f"Environment={_systemd_quote(_systemd_specifiers(f'{key}={value}'))}"
         for key, value in service_env(policy, host, port, shadow).items()
     ]
     lines = [
@@ -343,7 +448,8 @@ def systemd_unit(policy: Path, host: str, port: int, shadow: bool) -> str:
         "[Service]",
         "Type=simple",
         f"ExecStart={exec_start}",
-        f"WorkingDirectory={_systemd_value(str(policy.parent))}",
+        # systemd takes the rest of the line verbatim here: quotes would make it non-absolute.
+        f"WorkingDirectory={_systemd_specifiers(str(policy.parent))}",
         *environment,
         "Restart=always",
         "RestartSec=2",

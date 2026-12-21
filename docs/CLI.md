@@ -10,6 +10,19 @@ Every command is offline unless stated otherwise. No command writes an API key t
 prints one. The only exception is the documented one-time headless HMAC fallback of
 `gate audit enable`. Run `gate <command> --help` for the argparse summary.
 
+`gate --help` lists every command in four groups, then a 2-line quickstart:
+
+| Group | Commands |
+|---|---|
+| Start | `demo`, `init`, `config` |
+| Daemon | `up`, `down`, `status`, `reload` |
+| Policy & Audit | `lock`, `restore`, `policy`, `audit` (with `audit enable`, `audit pubkey`), `audit-keygen`, `verify-audit` |
+| Inspect | `check`, `explain`, `trace` |
+
+Supported platforms: Linux and macOS (everything), and native Windows (the daemon, hooks and
+every command except the OS service; use WSL2 for `--install-service`). See
+[`INTEGRATIONS.md`](INTEGRATIONS.md#operating-systems) for the details.
+
 Policy resolution for `up`, `status`, `reload`, `restore` and `audit enable`: `--policy`, else
 `$GATE_CONFIG`, else `./gate.yaml` if it exists, else `<config_dir>/gate.yaml`.
 `<config_dir>` is `$GATE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/gate`, else `~/.config/gate`.
@@ -82,7 +95,7 @@ fail-closed `PreToolUse` / `PostToolUse` hooks (`"onFailure": "block"`, timeout 
 
 ```bash
 gate up [--shadow] [--host 127.0.0.1] [--port 8000] [--policy PATH] [--wait SECONDS]
-gate up --install-service [--platform linux|darwin] [--dry-run] [--shadow] [--policy PATH]
+gate up --install-service [--platform linux|darwin|windows] [--dry-run] [--shadow] [--policy PATH]
 ```
 
 Validates the policy and its lock, then starts the daemon in the background. Its state goes to
@@ -96,24 +109,28 @@ Validates the policy and its lock, then starts the daemon in the background. Its
 | `--policy PATH` | Policy file (see resolution above) |
 | `--wait SECONDS` | Readiness timeout (default `15`); on timeout the process is stopped and the command exits `1` |
 | `--install-service` | Write and enable an always-on user service instead: systemd `~/.config/systemd/user/gate-daemon.service` or launchd `~/Library/LaunchAgents/org.gate-framework.gate-daemon.plist` |
-| `--platform` | `linux` or `darwin` (default: detected) |
+| `--platform` | `linux`, `darwin` or `windows` (default: detected) |
 | `--dry-run` | Print the service file and commands; write and run nothing |
 
 Refuses with exit `1` if a daemon is already running, or if the policy is invalid or does not
 match its lock (the error suggests `gate restore`).
 
+On native Windows (`--platform windows`, or detected), `--install-service` exits `1` before
+reading the policy, writes nothing, and points to `gate up` (run it again after each login) or to
+WSL2 with `systemd --user`.
+
 ### `gate down`
 
 ```bash
-gate down [--uninstall-service] [--platform linux|darwin] [--dry-run]
+gate down [--uninstall-service] [--platform linux|darwin|windows] [--dry-run]
 ```
 
 Stops the recorded daemon and removes its state (exit `0`, also when it is not running).
 
 | Flag | Effect |
 |---|---|
-| `--uninstall-service` | Disable and remove the systemd unit or launchd agent |
-| `--platform` | `linux` or `darwin` (default: detected) |
+| `--uninstall-service` | Disable and remove the systemd unit or launchd agent (exit `1` on native Windows, as for `--install-service`) |
+| `--platform` | `linux`, `darwin` or `windows` (default: detected) |
 | `--dry-run` | Print the commands; change nothing |
 
 ### `gate status`
@@ -156,7 +173,9 @@ gate lock [--config PATH]
 
 Validates the policy, writes `.gate.lock` (its SHA-256), and saves a read-only snapshot at
 `<config_dir>/snapshots/<sha256>.yaml`. It prints the hardening commands
-(`chmod 444 gate.yaml .gate.lock`, `export GATE_POLICY_SHA256=...`).
+(`chmod 444 gate.yaml .gate.lock`, `export GATE_POLICY_SHA256=...`). On Windows it prints
+`attrib +R gate.yaml .gate.lock` instead, with a note that the read-only attribute does not
+isolate users: use NTFS ACLs (`icacls`) for that.
 
 | Flag | Effect |
 |---|---|
@@ -188,7 +207,8 @@ gate check [--config PATH] [--hooks PATH]
 Read-only audit of a project. It prints one line per check:
 `<OK|WARN|FAIL> <check-id>: <message>`. The checks are `policy`, `lockfile`, `self_protect`,
 `hooks`, `writable` and `critic`. In zero-key mode `critic` is `OK`
-("Blind Critic disabled (zero-key Wave 1 mode)").
+("Blind Critic disabled (zero-key Wave 1 mode)"). A `writable` warning suggests `chmod 444`, or
+`attrib +R` on Windows.
 
 | Flag | Effect |
 |---|---|
@@ -243,6 +263,8 @@ gate audit AUDIT_LOG [--shadow-report] [--json]
 
 Summarizes an `audit.jsonl` (plain or signed; signatures are not checked here, use
 `gate verify-audit` for that). It reports totals, decisions, top rules and p50/p95 latency.
+`enable` and `pubkey` are reserved words here: to summarize a file with one of those names,
+write `gate audit ./enable` or `gate audit ./pubkey`.
 
 | Flag | Effect |
 |---|---|
@@ -267,6 +289,34 @@ One-command signed audit:
 | Flag | Effect |
 |---|---|
 | `--policy PATH` | Policy file (see resolution above) |
+
+### `gate audit pubkey`
+
+```bash
+gate audit pubkey [--policy PATH] [--key-file PATH]
+gate audit pubkey > audit-signing.pub
+gate verify-audit audit.jsonl --public-key audit-signing.pub
+```
+
+Prints the Ed25519 audit verification key to `stdout`, exactly as `gate audit-keygen` writes
+`audit-signing.pub` (SubjectPublicKeyInfo PEM), and exits `0`. Share it with whoever verifies
+your audit logs.
+
+- With `--key-file`, it uses that private key file, even when signing is off in the policy.
+- Otherwise signing must be enabled (`audit.sign: true` or `GATE_AUDIT_SIGN=1`). The key comes
+  from `audit.key_file`, else `$<audit.key_env>` (default `GATE_AUDIT_SIGNING_KEY`), else the
+  keyring entry `gate-daemon/audit-signing-key`.
+- When the key is a file with a matching sibling `.pub`, that file is printed. Without one, the
+  public key is derived in memory. A stale sibling is named in a warning on `stderr` and
+  ignored.
+- It never prints private key bytes or the audit HMAC key. It exits `1` with one message on
+  `stderr` and nothing on `stdout` when the policy is invalid, signing is off, or no valid key
+  can be loaded.
+
+| Flag | Effect |
+|---|---|
+| `--policy PATH` | Policy file (see resolution above) |
+| `--key-file PATH` | PEM Ed25519 private key file; overrides the policy |
 
 ### `gate trace`
 

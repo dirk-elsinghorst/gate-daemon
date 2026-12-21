@@ -58,6 +58,11 @@ STOP_TIMEOUT_S: Final = 10.0
 READY_POLL_S: Final = 0.1
 READY_REQUEST_TIMEOUT_S: Final = 2.0
 LOOPBACK: Final = frozenset({"127.0.0.1", "localhost", "::1"})
+WINDOWS_SERVICE_HELP: Final = (
+    "OS service install is not supported on native Windows. Run `gate up` to start the "
+    "daemon in the background (start it again after each login), or run gate-daemon inside "
+    "WSL2 with `systemd --user` and use `gate up --install-service` there."
+)
 
 
 def _err(message: str) -> None:
@@ -125,7 +130,7 @@ def _wait_ready(http_client: Any, spawner: Spawner, pid: int, url: str, wait_s: 
             try:
                 if client.get(f"{url}/openapi.json").status_code == 200:
                     return True
-            except Exception:  # not listening yet
+            except Exception:  # noqa: S110  # not listening yet; liveness and deadline bound it
                 pass
             if not spawner.alive(pid) or time.monotonic() >= deadline:
                 return False
@@ -351,6 +356,8 @@ def _platform(args: argparse.Namespace) -> str | None:
         return "linux"
     if sys.platform == "darwin":
         return "darwin"
+    if sys.platform == "win32":
+        return "windows"
     return None
 
 
@@ -366,6 +373,9 @@ def _run_all(runner: Runner, commands: list[list[str]]) -> bool:
 
 def _install_service(args: argparse.Namespace) -> int:
     platform = _platform(args)
+    if platform == "windows":
+        _err(WINDOWS_SERVICE_HELP)
+        return EXIT_ERROR
     if platform is None:
         _err(f"no service support for platform {sys.platform!r}; use --platform linux|darwin")
         return EXIT_ERROR
@@ -405,6 +415,9 @@ def _install_service(args: argparse.Namespace) -> int:
 
 def _uninstall_service(args: argparse.Namespace) -> int:
     platform = _platform(args)
+    if platform == "windows":
+        _err(WINDOWS_SERVICE_HELP)
+        return EXIT_ERROR
     if platform is None:
         _err(f"no service support for platform {sys.platform!r}; use --platform linux|darwin")
         return EXIT_ERROR

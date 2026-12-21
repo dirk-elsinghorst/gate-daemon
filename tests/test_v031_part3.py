@@ -318,7 +318,7 @@ def test_init_templates_validate_and_bind(
     assert code == 0, err
     raw = (tmp_path / "gate.yaml").read_bytes()
     document = yaml.safe_load(raw)
-    assert (document["policy_version"], document["extends"]) == ("0.3.1", extends)
+    assert (document["policy_version"], document["extends"]) == ("0.3.2", extends)
     assert document["allow_mode"] == "passthrough"
     assert document["loop_breaker"] == {"max_denials": 3}
     unit = document["security_unit"]
@@ -424,6 +424,7 @@ def test_init_global_writes_config_dir_policy_and_merges_home_settings(
     (home / ".claude").mkdir(parents=True)
     (home / ".claude" / "settings.json").write_text('{"model": "sonnet"}', encoding="utf-8")
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # Path.home() on Windows
     work = tmp_path / "work"
     (work / "dist").mkdir(parents=True)
     monkeypatch.chdir(work)
@@ -450,7 +451,9 @@ def test_init_signed_generates_keys_hmac_audit_block_and_lock(tmp_path: Path) ->
     assert code == 0, err
     keys = _config_dir() / "keys"
     private, public = keys / "audit-signing.key", keys / "audit-signing.pub"
-    assert _mode(private) == 0o600 and public.is_file()
+    assert private.is_file() and public.is_file()
+    if sys.platform != "win32":  # POSIX modes do not apply on NTFS
+        assert _mode(private) == 0o600
     hmac_value = store.entries[HMAC_SLOT]
     assert re.fullmatch(r"[0-9a-f]{64}", hmac_value)
     assert hmac_value not in out + err
@@ -714,11 +717,22 @@ def test_reload_validates_policy_and_lock_before_restarting(tmp_path: Path) -> N
 # --------------------------------------------------------------------------- §22.5 OS service
 
 
+def _systemd_word(text: str) -> str:
+    r"""Expect ``text`` verbatim, or double-quoted with ``\`` doubled when it holds a backslash.
+
+    POSIX paths stay unescaped; Windows paths (``C:\...``) need systemd's C-style escaping.
+    """
+    if "\\" not in text:
+        return text
+    return '"' + text.replace("\\", "\\\\") + '"'
+
+
 def test_install_service_linux_writes_systemd_unit_offline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Generate a ``systemd --user`` unit and activate it only through the injected runner."""
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))  # Path.home() on Windows
     policy = _locked_policy(tmp_path / "project")
     spawner, runner = FakeSpawner(), RecordingRunner()
     install = ("up", "--install-service", "--platform", "linux", "--policy", str(policy))
@@ -729,14 +743,15 @@ def test_install_service_linux_writes_systemd_unit_offline(
     unit = tmp_path / "home" / ".config" / "systemd" / "user" / UNIT_NAME
     lines = unit.read_text(encoding="utf-8").splitlines()
     assert [line for line in lines if line.startswith("[")] == ["[Unit]", "[Service]", "[Install]"]
+    audit = policy.parent / "audit.jsonl"
     for expected in (
         "Type=simple",
-        f"ExecStart={sys.executable} -m gate.main",
-        f"WorkingDirectory={policy.parent}",
-        f"Environment=GATE_CONFIG={policy}",
+        f"ExecStart={_systemd_word(sys.executable)} -m gate.main",
+        f"WorkingDirectory={policy.parent}",  # verbatim: systemd rejects a quoted directory
+        f"Environment={_systemd_word(f'GATE_CONFIG={policy}')}",
         "Environment=GATE_HOST=127.0.0.1",
         "Environment=GATE_PORT=8000",
-        f"Environment=GATE_AUDIT_PATH={policy.parent / 'audit.jsonl'}",
+        f"Environment={_systemd_word(f'GATE_AUDIT_PATH={audit}')}",
         "Environment=GATE_SHADOW_MODE=1",
         "Restart=always",
         "WantedBy=default.target",
@@ -775,6 +790,7 @@ def test_install_service_darwin_writes_launchd_plist_offline(
 ) -> None:
     """Generate a valid ``launchd`` LaunchAgent with ``RunAtLoad`` and ``KeepAlive``."""
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))  # Path.home() on Windows
     policy = _locked_policy(tmp_path / "project")
     runner = RecordingRunner()
     install = ("up", "--install-service", "--platform", "darwin", "--policy", str(policy))
@@ -812,7 +828,8 @@ def test_install_service_darwin_writes_launchd_plist_offline(
     bad = ("up", "--install-service", "--platform", "darwin", "--policy", str(broken))
     assert _run(*bad, spawner=FakeSpawner(), runner=RecordingRunner())[0] == 1
     assert not plist.exists()
-    assert _run("up", "--install-service", "--platform", "windows")[0] == 2
+    assert _run("up", "--install-service", "--platform", "windows")[0] == 1  # §25.3
+    assert _run("up", "--install-service", "--platform", "solaris")[0] == 2
 
 
 # --------------------------------------------------------------------------- §22.6 recovery
@@ -893,7 +910,7 @@ def _names(requirements: Sequence[str]) -> set[str]:
 def test_packaging_metadata_otlp_extra_and_plugin_manifest(tmp_path: Path) -> None:
     """PyPI-ready metadata, the ``otel-otlp`` extra and a plugin manifest wiring GATE hooks."""
     project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-    assert project["version"] == "0.3.1"
+    assert project["version"] == "0.3.2"
     assert _names(project["optional-dependencies"]["otel-otlp"]) == {
         "opentelemetry-api",
         "opentelemetry-sdk",

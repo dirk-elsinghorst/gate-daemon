@@ -602,9 +602,8 @@ def critic_tool_matches(patterns: Iterable[str], action: str) -> bool:
 
 def _choice(raw: Any, where: str, allowed: Iterable[str]) -> str:
     options = tuple(allowed)
-    if raw not in options:
+    if not isinstance(raw, str) or raw not in options:
         raise ValueError(f"{where} must be one of {list(options)}")
-    assert isinstance(raw, str)
     return raw
 
 

@@ -335,6 +335,37 @@ def _load_private_key(pem: bytes, source: str) -> Ed25519PrivateKey:
     return cast("Ed25519PrivateKey", key)
 
 
+def _load_key_file(path: Path, source: str) -> Ed25519PrivateKey:
+    try:
+        pem = path.expanduser().read_bytes()
+    except OSError as exc:
+        raise AuditSigningError(
+            f"cannot read the audit signing key file ({type(exc).__name__})"
+        ) from None
+    return _load_private_key(pem, source)
+
+
+def _signing_key(
+    config: AuditConfig, env: Mapping[str, str], keystore: KeyStore | None
+) -> tuple[Ed25519PrivateKey, Path | None]:
+    """Load the configured private key and the file it came from (``None`` if not a file)."""
+    if config.key_file is not None:
+        path = Path(config.key_file).expanduser()
+        return _load_key_file(path, "audit.key_file"), path
+    from_env = env.get(config.key_env)
+    if from_env:
+        return _load_private_key(from_env.encode("utf-8"), config.key_env), None
+    from_keyring = _keystore_lookup(keystore, SIGNING_KEYRING_USER)
+    if from_keyring:
+        source = f"keyring entry {KEYRING_SERVICE}/{SIGNING_KEYRING_USER}"
+        return _load_private_key(from_keyring.encode("utf-8"), source), None
+    raise AuditSigningError(
+        "audit.sign is true but no audit signing key was found: set audit.key_file, "
+        f"${config.key_env}, or keyring entry {KEYRING_SERVICE}/{SIGNING_KEYRING_USER} "
+        "(create one with 'gate audit-keygen')"
+    )
+
+
 def load_signer(
     config: AuditConfig,
     *,
@@ -366,27 +397,79 @@ def load_signer(
         return None
     _crypto()
     env = os.environ if environ is None else environ
-    if config.key_file is not None:
-        source = "audit.key_file"
-        try:
-            pem = Path(config.key_file).expanduser().read_bytes()
-        except OSError as exc:
-            raise AuditSigningError(
-                f"cannot read the audit signing key file ({type(exc).__name__})"
-            ) from None
-        return DsseSigner(_load_private_key(pem, source))
-    from_env = env.get(config.key_env)
-    if from_env:
-        return DsseSigner(_load_private_key(from_env.encode("utf-8"), config.key_env))
-    from_keyring = _keystore_lookup(keystore, SIGNING_KEYRING_USER)
-    if from_keyring:
-        source = f"keyring entry {KEYRING_SERVICE}/{SIGNING_KEYRING_USER}"
-        return DsseSigner(_load_private_key(from_keyring.encode("utf-8"), source))
-    raise AuditSigningError(
-        "audit.sign is true but no audit signing key was found: set audit.key_file, "
-        f"${config.key_env}, or keyring entry {KEYRING_SERVICE}/{SIGNING_KEYRING_USER} "
-        "(create one with 'gate audit-keygen')"
+    return DsseSigner(_signing_key(config, env, keystore)[0])
+
+
+def _public_pem(public_key: Ed25519PublicKey) -> bytes:
+    serialization = _crypto()[1]
+    pem: bytes = public_key.public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
     )
+    return pem
+
+
+def resolve_public_key(
+    config: AuditConfig,
+    *,
+    key_file: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+    keystore: KeyStore | None = None,
+) -> tuple[bytes, str | None]:
+    """Return the audit verification key as ``gate audit-keygen`` writes it (``SPEC.md`` §25.5).
+
+    Parameters
+    ----------
+    config : AuditConfig
+        Effective ``audit:`` block (``GATE_AUDIT_SIGN`` already applied); ignored when
+        ``key_file`` is given.
+    key_file : Path or None
+        Explicit private key file (``gate audit pubkey --key-file``); signing need not be on.
+    environ : Mapping[str, str] or None
+        Environment to read ``config.key_env`` from (default: ``os.environ``).
+    keystore : KeyStore or None
+        Keyring override (default: ``gate.credentials.default_keystore()``).
+
+    Returns
+    -------
+    tuple[bytes, str or None]
+        The SubjectPublicKeyInfo PEM, and a warning when a stale sibling ``.pub`` was
+        ignored. A sibling that holds the loaded key's public half is returned verbatim.
+        No private key material is ever returned.
+
+    Raises
+    ------
+    AuditSigningError
+        If signing is disabled (without ``key_file``), no key is found, or it is invalid.
+    """
+    _crypto()
+    env = os.environ if environ is None else environ
+    path: Path | None
+    if key_file is not None:
+        private_key, path = _load_key_file(key_file, "--key-file"), key_file.expanduser()
+    elif not config.sign:
+        raise AuditSigningError(
+            "audit signing is not enabled (audit.sign is false and GATE_AUDIT_SIGN is unset); "
+            "run 'gate audit enable' or pass --key-file"
+        )
+    else:
+        private_key, path = _signing_key(config, env, keystore)
+    derived = _public_pem(private_key.public_key())
+    if path is None:
+        return derived, None
+    sibling = path.with_suffix(".pub")
+    if not sibling.exists():
+        return derived, None
+    try:
+        stored = sibling.read_bytes()
+        matches = _raw_public_bytes(load_public_key(stored)) == _raw_public_bytes(
+            private_key.public_key()
+        )
+    except (OSError, AuditSigningError):
+        matches = False
+    if matches:
+        return stored, None
+    return derived, f"ignoring stale {sibling}: it does not hold this signing key's public half"
 
 
 def generate_keypair() -> tuple[bytes, bytes]:

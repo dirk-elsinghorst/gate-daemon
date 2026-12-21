@@ -186,8 +186,9 @@ def test_probe_never_interprets_shell_metacharacters(tmp_path: Path) -> None:
     assert not any(marker.exists() for marker in markers)
     recorded = json.loads(record.read_text())
     assert recorded["argv"] == argv[4:]
-    assert hostile_path in recorded["stdin"]
-    assert json.loads(recorded["stdin"])["file_path"] == hostile_path
+    stdin = json.loads(recorded["stdin"])  # parsed: Windows paths are JSON-escaped in raw text
+    assert hostile_path in stdin["command"]
+    assert stdin["file_path"] == hostile_path
 
 
 def test_payload_probe_stdin_is_canonical_json(tmp_path: Path) -> None:

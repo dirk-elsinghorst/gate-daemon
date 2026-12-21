@@ -1,10 +1,15 @@
-"""Transport-agnostic extraction and matching of action targets (``SPEC.md`` §7.5).
+r"""Transport-agnostic extraction and matching of action targets (``SPEC.md`` §7.5).
 
 An action's *targets* are the paths and words it may act on: the payload path
 plus every non-option word of a shell ``command``. Targets are normalized with
-``posixpath.normpath`` so ``dist/../src/x`` becomes ``src/x``. Globs match a
-target or any segment-suffix of it, which deliberately over-matches because
-globs only ever feed ``ASK`` / ``DENY`` decisions.
+``\`` -> ``/`` and ``posixpath.normpath`` so ``dist/../src/x`` and ``C:\repo\x``
+become ``src/x`` and ``C:/repo/x`` (``SPEC.md`` §25.1). Globs match a target or any
+segment-suffix of it, which deliberately over-matches because globs only ever feed
+``ASK`` / ``DENY`` decisions.
+
+Exclusions are the loosening direction, so they stay strict: a literal path value has its
+``\`` separators converted before the excludability check on Windows only (on POSIX ``\``
+is a legal file-name character), and a ``\`` left in a shell word always blocks exclusion.
 """
 
 from __future__ import annotations
@@ -12,6 +17,7 @@ from __future__ import annotations
 import posixpath
 import re
 import shlex
+import sys
 from collections.abc import Iterable, Mapping
 from typing import Any, Final
 
@@ -24,7 +30,7 @@ _EXPANSION_CHARS: Final = frozenset("$`{}[]*?~\\")
 
 
 def payload_path(payload: Mapping[str, Any]) -> str | None:
-    """Return the first path-like value of ``payload``.
+    r"""Return the first path-like value of ``payload``.
 
     Parameters
     ----------
@@ -34,17 +40,22 @@ def payload_path(payload: Mapping[str, Any]) -> str | None:
     Returns
     -------
     str or None
-        Value of ``file_path``, ``path``, or ``notebook_path``, if any is a string.
+        Value of ``file_path``, ``path``, or ``notebook_path``, if any is a string. On
+        Windows (``sys.platform == "win32"``) its ``\`` separators become ``/``, since the
+        value is a literal path rather than a shell word (``SPEC.md`` §25.1).
     """
     for key in PATH_KEYS:
         value = payload.get(key)
         if isinstance(value, str):
-            return value
+            return value.replace("\\", "/") if sys.platform == "win32" else value
     return None
 
 
 def normalize_target(target: str) -> str:
-    """Normalize a path-like target (``posixpath.normpath``, no leading ``./``).
+    r"""Normalize a path-like target (``\`` -> ``/``, ``posixpath.normpath``, no leading ``./``).
+
+    Converting ``\`` on every OS only widens matches, which feed ``ASK`` / ``DENY`` alone
+    (``SPEC.md`` §25.1); exclusions check the raw word first (``is_excludable``).
 
     Parameters
     ----------
@@ -56,7 +67,7 @@ def normalize_target(target: str) -> str:
     str
         Normalized target.
     """
-    return posixpath.normpath(target)
+    return posixpath.normpath(target.replace("\\", "/"))
 
 
 def _command_words(command: str) -> list[str]:
@@ -105,7 +116,25 @@ def event_targets(payload: Mapping[str, Any]) -> tuple[str, ...]:
             target = _word_target(word)
             if target is not None:
                 raw.append(target)
+        raw.extend(_literal_backslash_targets(command))
     return tuple(dict.fromkeys(normalize_target(target) for target in raw))
+
+
+def _literal_backslash_targets(command: str) -> list[str]:
+    r"""Return whitespace-split words containing ``\`` as literal paths (``SPEC.md`` §25.1).
+
+    POSIX ``shlex`` consumes unquoted ``\`` escapes, but shells such as PowerShell keep them, so
+    ``Remove-Item C:\repo\gate.yaml`` must also yield ``C:\repo\gate.yaml``. These extra
+    targets only widen matching (``ASK`` / ``DENY``); exclusions never see them.
+    """
+    targets: list[str] = []
+    for word in command.split():
+        if "\\" not in word:
+            continue
+        target = _word_target(word.strip("'\"();|&<>"))
+        if target is not None:
+            targets.append(target)
+    return targets
 
 
 def compile_glob(glob: str) -> re.Pattern[str]:
@@ -187,7 +216,7 @@ def _is_segment_suffix(short: str, long: str) -> bool:
 
 
 def paths_related(first: str, second: str) -> bool:
-    """Return whether either normalized path is a segment-suffix of the other.
+    r"""Return whether either normalized path is a segment-suffix of the other.
 
     Parameters
     ----------
@@ -199,8 +228,10 @@ def paths_related(first: str, second: str) -> bool:
     Returns
     -------
     bool
-        ``True`` if the paths may denote the same resource.
+        ``True`` if the paths may denote the same resource. ``\`` separators count as
+        ``/`` (``SPEC.md`` §25.1).
     """
+    first, second = first.replace("\\", "/"), second.replace("\\", "/")
     return _is_segment_suffix(first, second) or _is_segment_suffix(second, first)
 
 
