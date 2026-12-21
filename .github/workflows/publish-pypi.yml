@@ -13,26 +13,35 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
-      - name: Verify release tag matches pyproject.toml
-        if: github.ref_type == 'tag'
+      - name: Read version and verify release tag
+        id: meta
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || (github.ref_type == 'tag' && github.ref_name || '') }}
         run: |
           python - <<'PY'
           import os, tomllib
-          ref = os.environ["GITHUB_REF_NAME"]
           with open("pyproject.toml", "rb") as f:
               version = tomllib.load(f)["project"]["version"]
-          if ref != f"v{version}":
-              raise SystemExit(f"Tag {ref!r} does not match pyproject.toml version {version!r}")
-          print(f"Verified tag {ref} == {version}")
+          tag = os.environ.get("RELEASE_TAG", "")
+          if tag:
+              if tag != f"v{version}":
+                  raise SystemExit(f"Tag {tag!r} does not match pyproject.toml version {version!r}")
+              print(f"Verified tag {tag} == {version}")
+          else:
+              print(f"No release tag to verify; pyproject.toml version is {version}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"version={version}\n")
           PY
 
       - name: Build sdist and wheel
@@ -46,11 +55,33 @@ jobs:
           /tmp/wheel-smoke/bin/pip install --no-cache-dir dist/*.whl
           /tmp/wheel-smoke/bin/gate demo --json
 
+      - name: Generate CycloneDX SBOM from installed wheel
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          # Strip the installer so the SBOM lists only runtime distributions.
+          /tmp/wheel-smoke/bin/pip uninstall -y pip
+          python -m venv /tmp/sbom-tool
+          /tmp/sbom-tool/bin/pip install --no-cache-dir cyclonedx-bom
+          # Kept outside dist/ so the PyPI upload only sees wheel + sdist.
+          mkdir -p sbom
+          /tmp/sbom-tool/bin/cyclonedx-py environment /tmp/wheel-smoke/bin/python \
+            --pyproject pyproject.toml \
+            --spec-version 1.6 \
+            --output-format JSON \
+            --output-file "sbom/gate-daemon-${VERSION}-sbom.cdx.json"
+
       - name: Upload distributions
         uses: actions/upload-artifact@v4
         with:
           name: python-package-distributions
           path: dist/
+
+      - name: Upload SBOM
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-sbom
+          path: sbom/
 
   publish-pypi:
     name: Publish to PyPI (OIDC)
@@ -72,3 +103,42 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           attestations: true
+
+  attest-sbom:
+    name: Attest SBOM & attach to release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Download SBOM
+        uses: actions/download-artifact@v4
+        with:
+          name: release-sbom
+          path: sbom/
+
+      - name: Generate Sigstore SBOM attestation
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/*
+          sbom-path: sbom/gate-daemon-${{ needs.build.outputs.version }}-sbom.cdx.json
+
+      - name: Attach SBOM to GitHub Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          gh release upload "$TAG" \
+            "sbom/gate-daemon-${VERSION}-sbom.cdx.json" \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
