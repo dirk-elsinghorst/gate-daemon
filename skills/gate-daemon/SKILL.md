@@ -12,9 +12,11 @@ description: >-
 
 gate-daemon checks every agent tool call against a locked `gate.yaml` before it runs.
 
-## Safety boundary (read first)
+## Safety: Agent Workflow Rule (enforced by daemon `builtin:self-protect` + `.gate.lock`)
 
-You are the agent this policy governs. Stay on the inspect side of that line.
+You are the agent this policy governs. This Markdown only steers your workflow; it enforces
+nothing. Enforcement is the daemon's: `builtin:self-protect` and the `.gate.lock` Policy Lock
+deny the actions below whatever any prompt says. Stay on the inspect side of that line.
 
 **You may:**
 - read `gate.yaml`, `.gate.lock`, `audit.jsonl` and the docs below;
@@ -68,7 +70,7 @@ repository checkout, read them in place.
 | A command, flag, exit code or `GATE_*` variable | `docs/CLI.md` |
 | Writing or reading `gate.yaml`: storage, presets, labels, `require_origin`, CEL, probes, shadow | `docs/POLICY.md` |
 | Claude Code, Gemini CLI, MCP / agentgateway, AuthZEN, OpenTelemetry, OS service, Windows/WSL2 | `docs/INTEGRATIONS.md` |
-| The exact behavioral contract | [SPEC.md (v0.3.2)](https://github.com/dirk-elsinghorst/gate-daemon/blob/v0.3.2/SPEC.md) |
+| The exact behavioral contract | [SPEC.md (v0.3.3)](https://github.com/dirk-elsinghorst/gate-daemon/blob/v0.3.3/SPEC.md) |
 
 Find the installed copies with:
 

@@ -13,13 +13,14 @@ provenance DAG and always lets the prompt proceed (``SPEC.md`` §20.3).
 
 from __future__ import annotations
 
+import json
 from typing import Any, Final, Literal
 
 from fastapi import APIRouter
 from pydantic import BaseModel, ConfigDict, Field
 
 from gate.models import GateEvent, GateVerdict, HookStage
-from gate.scheduler import Scheduler
+from gate.scheduler import PostActionResult, Scheduler
 
 CLAUDE_ACTOR: Final = "claude-code"
 ALLOW_MODES: Final = ("passthrough", "auto_approve")
@@ -130,6 +131,58 @@ def to_pre_tool_response(
     }
 
 
+def to_post_tool_response(result: PostActionResult) -> dict[str, Any]:
+    """Map a ``post_action`` result to a Claude Code ``PostToolUse`` hook response.
+
+    Only an output the ``output_sanitizer`` changed is returned, as
+    ``hookSpecificOutput.updatedToolOutput`` in the tool's own output shape; otherwise the
+    response is ``{}`` and Claude Code delivers the original output.
+
+    Parameters
+    ----------
+    result : PostActionResult
+        The scheduler's result.
+
+    Returns
+    -------
+    dict[str, Any]
+        Hook response.
+    """
+    if not result.replaced:
+        return {}
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PostToolUse",
+            "updatedToolOutput": result.output,
+        }
+    }
+
+
+def _output_codec(response: Any) -> tuple[str | None, Any]:
+    """Return the sanitizer text of ``tool_response`` and how to restore its shape.
+
+    A string is reviewed as is. A JSON object or array is reviewed as JSON text and decoded
+    back; a reply that changes its type, an object's keys or an array's length raises, so
+    the scheduler keeps the raw output.
+    """
+    if response is None or isinstance(response, str):
+        return response, None
+    if not isinstance(response, dict | list):
+        return None, None
+
+    def restore(cleaned: str) -> Any:
+        value = json.loads(cleaned)
+        if type(value) is not type(response):
+            raise ValueError("sanitized output changed the tool output type")
+        if isinstance(value, dict) and set(value) != set(response):
+            raise ValueError("sanitized output changed the tool output keys")
+        if isinstance(value, list) and len(value) != len(response):
+            raise ValueError("sanitized output changed the tool output length")
+        return value
+
+    return json.dumps(response, ensure_ascii=False), restore
+
+
 def create_claude_router(
     scheduler: Scheduler, *, allow_mode: AllowMode = "passthrough"
 ) -> APIRouter:
@@ -157,14 +210,16 @@ def create_claude_router(
         return to_pre_tool_response(verdict, allow_mode=allow_mode)
 
     @router.post("/post-tool")
-    def post_tool(hook: ClaudeHookInput) -> dict[str, Any]:
-        """Record a ``PostToolUse`` hook in the metadata-only provenance ledger.
+    async def post_tool(hook: ClaudeHookInput) -> dict[str, Any]:
+        """Record a ``PostToolUse`` hook; return a sanitized output when one was made.
 
-        Declared synchronously so FastAPI runs it in a worker thread: ``result``
-        probes may spawn subprocesses.
+        The scheduler runs ``result`` probes off the event loop (they may spawn
+        subprocesses) and the opt-in ``output_sanitizer`` (``SPEC.md`` §26.7).
         """
-        scheduler.record_post_action(to_gate_event(hook, "post_action"))
-        return {}
+        event = to_gate_event(hook, "post_action")
+        text, restore = _output_codec(hook.tool_response)
+        result = await scheduler.post_action(event, output_text=text, restore=restore)
+        return to_post_tool_response(result)
 
     @router.post("/user-prompt")
     def user_prompt(hook: ClaudePromptInput) -> dict[str, Any]:

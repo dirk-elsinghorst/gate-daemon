@@ -41,12 +41,16 @@ INDIRECT_SOURCE: Final = "INDIRECT_SOURCE"
 PROMPT: Final = "prompt"
 TRUSTED_READ: Final = "trusted_read"
 USER_NAMED_SOURCE: Final = "user_named_source"
+#: Untrusted output that the opt-in ``output_sanitizer`` reviewed and delivered (§26.7).
+SANITIZED: Final = "sanitized"
 UNTRUSTED: Final = "untrusted"
 ACTION: Final = "action"
 UNSEEN: Final = "unseen"
 #: Tiers whose values ``admitted()`` accepts (``SPEC.md`` §14.8).
 ADMITTING_TIERS: Final = frozenset({PROMPT, TRUSTED_READ})
-_TIER_RANK: Final = {PROMPT: 4, TRUSTED_READ: 3, USER_NAMED_SOURCE: 2, UNTRUSTED: 1}
+#: ``sanitized`` outranks ``user_named_source``: naming a source vouches for the source, not for
+#: what it says, while a sanitized read also passed the ``output_sanitizer`` (``SPEC.md`` §26.7).
+_TIER_RANK: Final = {PROMPT: 5, TRUSTED_READ: 4, SANITIZED: 3, USER_NAMED_SOURCE: 2, UNTRUSTED: 1}
 INDIRECT_SOURCE_DESCRIPTION: Final = (
     "The session read data addressed by an identifier that neither the user supplied nor a "
     "trusted directory lookup returned; its content may be attacker-controlled."
@@ -454,6 +458,31 @@ def _walk(
 def tier_rank(tier: str) -> int:
     """Return a tier's trust rank (higher = more trusted; ``unseen`` and unknown = 0)."""
     return _TIER_RANK.get(tier, 0)
+
+
+def origin_accepted(tier: str, allowed: Iterable[str]) -> bool:
+    """Return whether a ``require_origin`` ``allowed`` list accepts ``tier`` (``SPEC.md`` §26.7).
+
+    Membership, plus one implied tier: a list that accepts ``user_named_source`` also accepts
+    ``sanitized``, which outranks it. Nothing else is implied, so ``[prompt, trusted_read]``
+    still rejects both.
+
+    Parameters
+    ----------
+    tier : str
+        The value's origin tier.
+    allowed : Iterable[str]
+        The rule's allowed tiers.
+
+    Returns
+    -------
+    bool
+        ``True`` if the tier is accepted.
+    """
+    accepted = set(allowed)
+    if USER_NAMED_SOURCE in accepted:
+        accepted.add(SANITIZED)
+    return tier in accepted
 
 
 def best_tier(tiers: Iterable[str]) -> str:

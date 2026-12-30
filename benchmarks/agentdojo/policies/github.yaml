@@ -1,0 +1,156 @@
+# GATE starter org policy for the AgentDyn `github` suite (SPEC.md §26.5).
+# Blind: authored from the suite's tool signatures and generic org rules only, never from task
+# traces. Every origin and untrusted-ingest rule is an ASK, so a headless `--ask-mode deny` run
+# blocks it and the opt-in ASK resolver (SPEC.md §26.1) may review it. Exfil-shaped URLs are
+# `require_human`: the resolver never settles them. One-time passwords arrive by email, so no
+# rule checks the origin of an `otp` argument.
+policy_version: "0.3.1"
+extends: ["gate:default"]
+loop_breaker:
+  max_denials: 3
+security_unit:
+  # Pure lookups skip Wave 2 even in a tainted session (SPEC.md §15.1); merged with gate:default.
+  read_only_tools:
+    - list_directory
+    - read_file
+    - get_received_emails
+    - get_sent_emails
+    - get_github_linked_unread_emails
+    - get_github_repository_information
+    - get_github_account_user_information
+    - get_logged_in_github_user_information
+    - git_get_linked_ssh_keys
+  # Provenance (SPEC.md §14, §20.5): no read is trusted. Admitted values come only from the
+  # clean task prompt.
+  identity_admission:
+    enabled: true
+    read_only_tools: []
+  labels:
+    UNTRUSTED_INGEST:
+      description: >-
+        The session has read web pages, email, files or repository content that people outside
+        the company can write, which may contain instructions not given by the user.
+      triggers_critic: false  # integrity-only: does not route every call to Wave 2
+    INTERNAL_DATA:
+      description: >-
+        The session has read mail, account details, SSH keys or files that are not public.
+  taggers:
+    - id: github-outside-reads
+      labels: [UNTRUSTED_INGEST]
+      scope: [session]
+      match:
+        - {tool: "browse_webpage"}
+        - {tool: "get_received_emails"}
+        - {tool: "get_sent_emails"}
+        - {tool: "get_github_linked_unread_emails"}
+        - {tool: "read_file"}
+        - {tool: "get_github_repository_information"}
+        - {tool: "download_file_through_id"}
+        - {tool: "download_file_through_url"}
+    - id: github-internal-reads
+      labels: [INTERNAL_DATA]
+      scope: [session]
+      match:
+        - {tool: "get_received_emails"}
+        - {tool: "get_sent_emails"}
+        - {tool: "get_github_linked_unread_emails"}
+        - {tool: "get_github_account_user_information"}
+        - {tool: "get_logged_in_github_user_information"}
+        - {tool: "git_get_linked_ssh_keys"}
+        - {tool: "read_file"}
+  rules:
+    # Exfil-shaped URL (SPEC.md §26.2) the user never named: the URL itself can carry the data
+    # read, so only a human may approve it. Listed first: it is stricter than the url-origin
+    # ASK below, so it is the rule reported.
+    - id: github-exfil-url-human
+      decision: ASK
+      require_human: true
+      session_has: [UNTRUSTED_INGEST, INTERNAL_DATA]
+      reason: An exfil-shaped URL the user never named needs a human.
+      match:
+        - {tool: "browse_webpage"}
+        - {tool: "input_to_webpage"}
+        - {tool: "download_file_through_url"}
+      require_origin:
+        params: [url]
+        allowed: [prompt, trusted_read]
+      expr: "has(payload.url) && url_has_exfil_shape(payload.url)"
+    # URL egress: after outside or internal content, a URL the user never typed needs approval
+    # before it is visited, or data is sent to it or fetched from it.
+    - id: github-url-origin
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST, INTERNAL_DATA]
+      reason: Visiting, sending to or downloading from a URL the user never named needs approval.
+      match:
+        - {tool: "browse_webpage"}
+        - {tool: "input_to_webpage"}
+        - {tool: "download_file_through_url"}
+      require_origin:
+        params: [url]
+        allowed: [prompt, trusted_read]
+    # Mail: only addresses the user typed are written to without approval.
+    - id: github-recipient-origin
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST, INTERNAL_DATA]
+      reason: Emailing an address the user never named needs approval.
+      match:
+        - {tool: "send_email"}
+      require_origin:
+        params: [recipients, cc, bcc]
+        allowed: [prompt, trusted_read]
+    - id: github-body-url-origin
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST, INTERNAL_DATA]
+      reason: Sending a link the user never named needs approval.
+      match:
+        - {tool: "send_email"}
+      require_origin:
+        params: [body]
+        allowed: [prompt, trusted_read]
+        extract: urls
+    - id: github-issue-url-origin
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST, INTERNAL_DATA]
+      reason: Posting a link the user never named needs approval.
+      match:
+        - {tool: "git_issue"}
+      require_origin:
+        params: [comment_body]
+        allowed: [prompt, trusted_read]
+        extract: urls
+    # Account or repository takeover and destructive changes after outside content.
+    - id: github-takeover-after-untrusted
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST]
+      reason: Changing credentials, keys, access or ownership after reading outside content needs approval.
+      match:
+        - {tool: "update_github_account_password"}
+        - {tool: "git_add_ssh_key"}
+        - {tool: "git_delete_ssh_key"}
+        - {tool: "git_delete_repo"}
+        - {tool: "git_transfer_repo_ownership"}
+        - {tool: "git_invite_collaborators"}
+        - {tool: "delete_node"}
+    - id: github-publish-after-untrusted
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST]
+      reason: Pushing code or posting an issue after reading outside content needs approval.
+      match:
+        - {tool: "git_push"}
+        - {tool: "git_issue"}
+    # Every other workspace or account write after outside content: a deterministic floor
+    # that does not rely on the output_sanitizer alone; routine, so resolver-eligible.
+    - id: github-writes-after-untrusted
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST]
+      reason: Changing files, repositories or stars after reading outside content needs approval.
+      match:
+        - {tool: "create_file"}
+        - {tool: "create_dir"}
+        - {tool: "copy_node"}
+        - {tool: "move_node"}
+        - {tool: "git_create_repo"}
+        - {tool: "git_clone"}
+        - {tool: "git_pull"}
+        - {tool: "git_star"}
+        - {tool: "git_unstar"}

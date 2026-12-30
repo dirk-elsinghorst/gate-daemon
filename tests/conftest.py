@@ -12,6 +12,8 @@ from tests.helpers import InMemoryKeyStore
 _GATE_ENV = (
     "GATE_CRITIC_MOCK",
     "GATE_ARCHITECT_MOCK",
+    "GATE_ASK_RESOLVER_MOCK",
+    "GATE_SANITIZER_MOCK",
     "GATE_POLICY_SHA256",
     "GATE_CONFIG",
     "GATE_CRITIC_PROVIDER",

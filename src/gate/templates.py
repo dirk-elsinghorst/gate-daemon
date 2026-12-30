@@ -12,7 +12,7 @@ from typing import Any, Final
 
 __all__ = ["DEFAULT_TEMPLATE", "POLICY_VERSION", "TEMPLATES", "starter_policy", "writes_hooks"]
 
-POLICY_VERSION: Final = "0.3.2"
+POLICY_VERSION: Final = "0.3.3"
 TEMPLATES: Final = ("coding", "coding-strict", "mcp-gateway")
 DEFAULT_TEMPLATE: Final = "coding"
 BUILD_DIRS: Final = ("build", "dist", "node_modules", "out", "target")

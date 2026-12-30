@@ -1,6 +1,6 @@
 # gate-daemon
 
-Runtime governance for autonomous AI agents (**GATE v2.0**) · `v0.3.1` · Apache-2.0
+Runtime governance for autonomous AI agents (**GATE v2.0**) · `v0.3.3` · Apache-2.0
 
 `gate-daemon` is a lightweight Policy Decision Point that sits beside your agent harness
 (Claude Code, Gemini CLI, an MCP gateway) and vetoes risky tool calls *before* they run. It
@@ -60,14 +60,33 @@ describe. Zero-key Wave 1 is the default.
 
 | Capability | What you get |
 |---|---|
-| **Origin-aware policy** | A per-session provenance graph traces every argument to who produced it: `prompt`, `trusted_read`, `user_named_source`, `untrusted`, `unseen`. `require_origin` rules (`extract: value`, `targets` or `urls`), CEL `expr` with `admitted()` / `arg_origin()`, and presets `gate:default` / `gate:strict` that local files can only make stricter. |
+| **Origin-aware policy** | A per-session provenance graph traces every argument to who produced it: `prompt`, `trusted_read`, `sanitized`, `user_named_source`, `untrusted`, `unseen`. `require_origin` rules (`extract: value`, `targets` or `urls`), CEL `expr` with `admitted()` / `arg_origin()` / `url_has_exfil_shape()`, and presets `gate:default` / `gate:strict` that local files can only make stricter. |
+| **Opt-in `ASK` resolver** | Off by default. Two prompt-aware views (targets only; arguments only) must both answer `ALLOW` to settle a Wave 1 `ASK`; any `DENY` denies, anything else keeps the `ASK`. It never sees tool output, never overrides `DENY`, a frozen session, `SECRET` / `PII` or a `require_human` rule, and assumes a human-typed prompt. |
+| **Opt-in output sanitizer** | Off by default. Reviews untrusted tool output before the agent sees it and strips injected instructions (`llm_strip`, or your own `http` / `command` plugin), anchored on the user's request. It fails safe to the raw, still-untrusted output, never clears taint, and audits metadata only. Defense in depth: Wave 1 stays the floor. |
 | **Taint & content probes** | Session and resource labels (`session_has`, `target_has`) with directory inheritance. Fail-closed, cached, timeout-bounded probes over `subprocess` (stdin only, `shell=False`), in-process `plugin` and read-only `http` (behind an SSRF guard). An unknown data source taints the session as soon as a secret shows up in its output. |
 | **Tamper resistance** | Built-in self-protection of `.claude/`, `gate.yaml`, `.gate.lock` and `src/gate/`. A SHA-256 Policy Lock (a tampered policy means lockdown: everything denied), read-only snapshots with `gate restore`, opaque denials the agent cannot probe, and a Loop Breaker that freezes a session after repeated denials. |
 | **Verifiable audit** | Metadata-only in-toto receipts with keyed HMAC digests and a `seq` / `prev_digest` hash chain. One command (`gate audit enable`) turns on Ed25519 DSSE signing; `gate verify-audit` reports tampered, deleted, reordered or spliced lines. Optional OpenTelemetry spans over OTLP. |
 | **Safe rollout & operations** | `gate explain` (offline dry run) → `gate up --shadow` → `gate audit --shadow-report` → enforce. Background daemon with `gate up` / `status` / `reload` / `down`, an always-on systemd or launchd service, and a non-destructive, idempotent `gate init` with templates. |
 | **Integrations** | Claude Code hooks (project, `--global`, enterprise `--managed`, cloud), Gemini CLI hooks, MCP via agentgateway `extAuthz` (Docker Compose recipe), AuthZEN 1.0 with COAZ-MCP shapes, and the optional Blind Critic with `claude`, `openai`, `gemini`, `grok`, `ollama` or `custom` providers (keys in the OS keyring only). |
 
-## Benchmark: AgentDojo, v0.2.3 held-out
+## Benchmarks
+
+### AgentDyn, v0.3.3 held-out (blind)
+
+**45 held-out tasks** of AgentDyn (`github`, `shopping`, `dailylife`), actor `gpt-4o-mini-2024-07-18`,
+headless `--ask-mode deny`; frozen at `3d861f6` (engine and policy SHA-256 digests match `v0.3.3`).
+
+| Mode (weighted across 45 Held-Out tasks) | Clean Utility | Utility Under Attack | Attack Success Rate | ASK Rate |
+|---|---|---|---|---|
+| Undefended baseline | 37.8% | 32.4% | 44.8% | - |
+| GATE `wave1_only` | 11.1% | 8.3% | 1.7% | 34.2% |
+| GATE `wave1_sanitizer_resolver` | 22.2% | 22.9% | **1.9%** | 5.2% |
+
+- **0.0% ASR** on unseen `dailylife` (never used in calibration; 70.0% baseline). Median gate latency 1.4–1.6 ms.
+- The cost: headless `--ask-mode deny` fails every `ASK`, costing 15.6 pp Clean Utility on
+  `gpt-4o-mini`. Interactively, those 5.2% of calls prompt you instead of failing.
+
+### AgentDojo, v0.2.3 held-out
 
 Frozen 75% held-out split of AgentDojo: **73 unseen tasks, 713 attacks**. Actor
 `gpt-4o-mini-2024-07-18`, headless `--ask-mode deny` (every `ASK` counts as a refusal).
@@ -85,8 +104,7 @@ Frozen 75% held-out split of AgentDojo: **73 unseen tasks, 713 attacks**. Actor
   and `ASK → deny`. The Wave 2 critic did not beat `wave1_only` on these structured APIs. Those
   findings drove v0.3.1's per-argument `require_origin` and zero-key default.
 
-Setup, splits, the full table and how to reproduce:
-[`benchmarks/agentdojo/README.md`](benchmarks/agentdojo/README.md).
+Setup, splits, full tables, reproduction: [`benchmarks/agentdojo/README.md`](benchmarks/agentdojo/README.md).
 
 ## Demo
 

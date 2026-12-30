@@ -11,7 +11,6 @@ weakening enforcement.
 
 from __future__ import annotations
 
-import ipaddress
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -24,6 +23,7 @@ from gate.identity import (
     INDIRECT_SOURCE,
     INDIRECT_SOURCE_DESCRIPTION,
     PROMPT,
+    SANITIZED,
     TRUSTED_READ,
     USER_NAMED_SOURCE,
     KeyMatcher,
@@ -33,6 +33,7 @@ from gate.models import GateEvent
 from gate.presets import RESERVED_ID_PREFIX, preset_item
 from gate.targets import compile_glob, glob_matches
 from gate.units.expressions import CompiledExpr, compile_expr
+from gate.urls import host_risk
 
 RuleDecision = Literal["ASK", "DENY"]
 ProbeAction = Literal["ASK", "DENY", "TAG"]
@@ -75,7 +76,7 @@ DEFAULT_READ_ONLY_TOOLS: Final = frozenset({"Read", "Grep", "Glob", "LS"})
 #: Tools that meet the Blind Critic when Wave 2 is enabled and ``critic_tools`` is unset (§20.2).
 DEFAULT_CRITIC_TOOLS: Final[tuple[str, ...]] = ("Bash", "Write", "Edit")
 #: Tiers a ``require_origin`` block may allow (``SPEC.md`` §20.5).
-ORIGIN_TIERS: Final = frozenset({PROMPT, TRUSTED_READ, USER_NAMED_SOURCE})
+ORIGIN_TIERS: Final = frozenset({PROMPT, TRUSTED_READ, USER_NAMED_SOURCE, SANITIZED})
 _ORIGIN_KEYS: Final = frozenset({"params", "allowed", "extract"})
 _ORIGIN_EXTRACTS: Final[tuple[OriginExtract, ...]] = ("value", "targets", "urls")
 _MATCHER_KEYS: Final = frozenset({"tool", "path_regex", "cmd_regex", "target_glob"})
@@ -93,6 +94,7 @@ _RULE_KEYS: Final = frozenset(
         "exclude_target_glob",
         "expr",
         "require_origin",
+        "require_human",
     }
 )
 _PROBE_KEYS: Final = frozenset(
@@ -121,8 +123,6 @@ _TRANSPORT_KEYS: Final[Mapping[ProbeType, frozenset[str]]] = {
     "plugin": frozenset({"plugin"}),
     "http": frozenset({"url", "headers", "allow_loopback"}),
 }
-_METADATA_HOSTS: Final = frozenset({"metadata.google.internal"})
-_AMBIGUOUS_NUMERIC_HOST: Final = re.compile(r"[0-9.]+|0x[0-9a-f.x]*", re.IGNORECASE)
 _HEADER_NAME_RE: Final = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
 _SCOPES: Final = frozenset({"session", "resource"})
 
@@ -280,6 +280,8 @@ class Rule:
         Optional CEL condition evaluated after every other condition (v0.2.3).
     require_origin : OriginRequirement or None
         Optional parameter-origin condition, evaluated before ``expr`` (v0.3.1).
+    require_human : bool
+        ``ASK`` rules only: the ``ASK`` resolver never settles it (v0.3.3, ``SPEC.md`` §26.1).
     """
 
     id: str
@@ -291,6 +293,7 @@ class Rule:
     exclude_globs: tuple[re.Pattern[str], ...] = ()
     expr: CompiledExpr | None = None
     require_origin: OriginRequirement | None = None
+    require_human: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -514,7 +517,7 @@ def _probe_url(raw: Any, where: str, allow_loopback: bool) -> str:
         raise ValueError(f"{where} must be an http:// or https:// URL with a host")
     if parts.username is not None or parts.password is not None:
         raise ValueError(f"{where} must not carry credentials (use headers)")
-    risk = _host_risk(host.rstrip(".").lower())
+    risk = host_risk(host.rstrip(".").lower())
     if risk == "blocked":
         raise ValueError(
             f"{where}: link-local, metadata, unspecified or ambiguous hosts are never allowed"
@@ -522,25 +525,6 @@ def _probe_url(raw: Any, where: str, allow_loopback: bool) -> str:
     if risk == "loopback" and not allow_loopback:
         raise ValueError(f"{where}: loopback hosts need allow_loopback: true")
     return raw
-
-
-def _host_risk(host: str) -> Literal["ok", "loopback", "blocked"]:
-    """Classify a literal URL host for the SSRF guard (no DNS resolution)."""
-    if host in _METADATA_HOSTS:
-        return "blocked"
-    if host == "localhost" or host.endswith(".localhost"):
-        return "loopback"
-    try:
-        address: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(host)
-    except ValueError:
-        return "blocked" if _AMBIGUOUS_NUMERIC_HOST.fullmatch(host) else "ok"
-    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
-        address = address.ipv4_mapped
-    if address.is_link_local or address.is_unspecified:
-        return "blocked"
-    if address.is_loopback:
-        return "loopback"
-    return "ok"
 
 
 def _mapping(raw: Any, where: str, allowed: frozenset[str]) -> Mapping[str, Any]:
@@ -858,6 +842,11 @@ class _Parser:
         reason = spec.get("reason")
         if reason is not None and (not isinstance(reason, str) or not reason.strip()):
             raise ValueError(f"{where}.reason must be a non-empty string")
+        require_human = spec.get("require_human", False)
+        if not isinstance(require_human, bool):
+            raise ValueError(f"{where}.require_human must be a boolean")
+        if require_human and decision != "ASK":
+            raise ValueError(f"{where}.require_human is only valid on an ASK rule")
         session_has = spec.get("session_has")
         target_has = spec.get("target_has")
         return Rule(
@@ -874,6 +863,7 @@ class _Parser:
             exclude_globs=self._excludes(spec, where),
             require_origin=self._require_origin(spec, f"{where}.require_origin"),
             expr=self._expr(spec, where),
+            require_human=require_human,
         )
 
     def _require_origin(self, spec: Mapping[str, Any], where: str) -> OriginRequirement | None:

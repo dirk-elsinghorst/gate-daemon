@@ -473,6 +473,13 @@ def _ranked(counter: Counter[Any]) -> list[tuple[Any, int]]:
     return sorted(counter.items(), key=lambda item: (-item[1], str(item[0])))
 
 
+def _decision_records(
+    records: Sequence[tuple[Mapping[str, Any], bool]],
+) -> list[tuple[Mapping[str, Any], bool]]:
+    """Drop ``output_sanitizer`` review lines, which carry no decision (``SPEC.md`` §26.7)."""
+    return [(p, signed) for p, signed in records if "output_sanitizer" not in p]
+
+
 def audit_summary(records: Sequence[tuple[Mapping[str, Any], bool]]) -> dict[str, Any]:
     """Summarize decoded audit lines (``SPEC.md`` §21.4).
 
@@ -486,6 +493,7 @@ def audit_summary(records: Sequence[tuple[Mapping[str, Any], bool]]) -> dict[str
     dict[str, Any]
         Totals, decision counts, top rules and nearest-rank latency percentiles.
     """
+    records = _decision_records(records)
     decisions = dict.fromkeys(DECISIONS, 0)
     rules: Counter[str] = Counter()
     durations: list[float] = []
@@ -528,7 +536,9 @@ def shadow_report(records: Sequence[tuple[Mapping[str, Any], bool]]) -> dict[str
     dict[str, Any]
         Shadow count, would-block / would-ask counts, and per-rule and per-action counts.
     """
-    shadowed = [predicate for predicate, _ in records if predicate.get("shadow") is True]
+    shadowed = [
+        predicate for predicate, _ in _decision_records(records) if predicate.get("shadow") is True
+    ]
     rules: Counter[tuple[str, str]] = Counter()
     actions: Counter[str] = Counter()
     for predicate in shadowed:

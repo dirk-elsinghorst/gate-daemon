@@ -37,6 +37,8 @@ ValueSource = Literal["env", "config", "policy", "default", "none"]
 ANTHROPIC_VERSION: Final = "2026-10-21"
 ANTHROPIC_MAX_TOKENS: Final = 4096
 DEFAULT_PROVIDER: Final = "gemini"
+#: Presets whose endpoint honors a ``response_format`` JSON Schema (``SPEC.md`` §26.3).
+JSON_SCHEMA_PRESETS: Final = frozenset({"openai", "gemini"})
 CONFIG_FILE: Final = "config.json"
 CONFIG_KEYS: Final = frozenset({"provider", "model", "api_url"})
 
@@ -349,7 +351,11 @@ def resolve_from_environment(
 
 
 def build_request(
-    settings: CriticSettings, system_prompt: str, user_message: str
+    settings: CriticSettings,
+    system_prompt: str,
+    user_message: str,
+    *,
+    json_schema: Mapping[str, Any] | None = None,
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
     """Build the critic HTTP request for the resolved provider.
 
@@ -361,6 +367,10 @@ def build_request(
         Blind Critic system prompt.
     user_message : str
         Serialized, metadata-only critic input.
+    json_schema : Mapping[str, Any] or None
+        Optional non-strict JSON Schema for the reply (``SPEC.md`` §26.3). Sent only to the
+        ``JSON_SCHEMA_PRESETS`` (as ``response_format: json_schema``); every other preset keeps
+        its body unchanged.
 
     Returns
     -------
@@ -391,6 +401,15 @@ def build_request(
         if settings.api_key:
             headers["Authorization"] = f"Bearer {settings.api_key}"
         body["response_format"] = {"type": "json_object"}
+        if json_schema is not None and preset.name in JSON_SCHEMA_PRESETS:
+            body["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "security_contract",
+                    "strict": False,
+                    "schema": json.loads(json.dumps(json_schema)),
+                },
+            }
         body["messages"] = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_message},

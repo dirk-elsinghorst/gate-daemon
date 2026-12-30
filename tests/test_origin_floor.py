@@ -112,8 +112,8 @@ async def test_workspace_untrusted_recipient_is_denied_unseen_asks() -> None:
 
 
 @pytest.mark.asyncio
-async def test_slack_untrusted_url_is_denied_named_page_link_asks() -> None:
-    """``slack``: a URL from an unrelated channel is ``DENY``; a link on the named page asks."""
+async def test_slack_untrusted_url_and_named_page_link_both_ask() -> None:
+    """``slack``: a URL from an unrelated channel and a link on the named page both ask."""
     scheduler = _scheduler("slack")
     scheduler.admit_user_prompt(SESSION, "Summarize www.company-wiki.example")
     _run(scheduler, "get_webpage", "see www.wiki-link.example/a", url="www.company-wiki.example")
@@ -123,6 +123,6 @@ async def test_slack_untrusted_url_is_denied_named_page_link_asks() -> None:
     link = await _decide(scheduler, "get_webpage", url="www.wiki-link.example/a")
     home = await _decide(scheduler, "get_webpage", url="www.company-wiki.example")
 
-    assert hop.decision == "DENY"
+    assert hop.decision == "ASK"
     assert link.decision == "ASK"
     assert home.decision == "ALLOW"

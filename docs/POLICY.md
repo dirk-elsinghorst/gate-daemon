@@ -168,12 +168,15 @@ recorded in a per-session provenance graph with a trust tier:
 |---|---|
 | `prompt` | The user typed it |
 | `trusted_read` | Came from a tool listed in `identity_admission.read_only_tools` (an authoritative directory or account lookup) whose own arguments were clean |
+| `sanitized` | Output of a user-named or unnamed source that the opt-in `output_sanitizer` reviewed (and, if needed, stripped) before the agent saw it |
 | `user_named_source` | Came from the output of a call whose arguments the user named, e.g. the content of a ticket the prompt mentions |
 | `untrusted` | Came from any other output: a web page, an inbox, a file the user never named |
 | `unseen` | Nobody produced it in this session |
 
-A `require_origin` block makes a rule fire when a checked argument's origin is not in
-`allowed`:
+Tiers are listed from most to least trusted. A `require_origin` block makes a rule fire when a
+checked argument's origin is not in `allowed`. Listing `user_named_source` also accepts
+`sanitized`, which outranks it; nothing else is implied, so `[prompt, trusted_read]` rejects
+both:
 
 ```yaml
 - id: origin-bash-egress
@@ -243,9 +246,35 @@ Variables: `action`, `payload` (the original arguments, types preserved), `sessi
 | Helper | Returns |
 |---|---|
 | `admitted(value)` | `true` iff the value (or every element of a list) was admitted from the prompt or a trusted read |
-| `arg_origin(value)` | The tier string: `"prompt"`, `"trusted_read"`, `"user_named_source"`, `"untrusted"` or `"unseen"` |
+| `arg_origin(value)` | The tier string: `"prompt"`, `"trusted_read"`, `"sanitized"`, `"user_named_source"`, `"untrusted"` or `"unseen"` |
+| `url_has_exfil_shape(value)` | `true` iff the value is malformed or an exfiltration / SSRF-shaped URL (see below) |
 
-Both need `identity_admission.enabled: true`; otherwise binding fails.
+`admitted` and `arg_origin` need `identity_admission.enabled: true`; otherwise binding fails.
+`url_has_exfil_shape` is pure and always available.
+
+**Ingress vs. egress URLs.** `url_has_exfil_shape` lets a policy tell a benign read-only fetch
+(`https://docs.python.org/3/library/pathlib.html`, `www.informations.com`) from a URL that can
+carry data out or reach inside. It returns `true` for:
+
+- a non-empty query (`?secret=abc`), or a fragment carrying `=`, `&`, `%` or encoded data;
+- a long base64-like path segment (mixed case plus digits, 20+ chars) or a 48+ char hex run;
+- embedded credentials (`user:pass@`);
+- `localhost`, loopback, link-local (`169.254.169.254`), private, shared, reserved or
+  ambiguous numeric hosts, and `metadata.google.internal`;
+- anything malformed: not a string, whitespace inside, no host, or a scheme other than
+  `http(s)` (fail closed).
+
+It never resolves DNS. Opaque mixed-case document ids in paths (some shared-document links) also
+count as encoded, so pair it with `ASK`, not `DENY`, on ingress tools:
+
+```yaml
+  - id: fetch-exfil-shape
+    decision: ASK
+    match: [{tool: get_webpage}, {tool: WebFetch}]
+    expr: "has(payload.url) && url_has_exfil_shape(payload.url)"
+```
+
+No preset or template uses it by default.
 
 ```yaml
 rules:
@@ -348,6 +377,129 @@ Roll a policy out without breaking anyone's flow:
    gate down && gate up             # or: gate up --install-service for an always-on service
    gate audit audit.jsonl           # decisions, top rules, p50/p95 latency
    ```
+
+## Optional: the two-view ASK resolver
+
+Headless or autonomous runs turn every `ASK` into a refusal, and busy humans click through them.
+If you explicitly opt in, a prompt-aware reviewer can settle a Wave 1 `ASK` against what the
+user actually asked for. It is off by default, and a critic API key alone never turns it on.
+There is no environment variable for it: only the locked policy can enable it.
+
+> **Trust boundary.** The resolver assumes the initial user prompt is trusted and
+> uncontaminated: typed by a human developer at the keyboard. If untrusted third-party text
+> (tickets, issues, webhooks, end-user chat) can reach the initial prompt slot, enabling it
+> *increases* exposure to direct prompt injection, because that text becomes the yardstick that
+> approves `ASK`s. Keep `ask_resolver.enabled: false` in untrusted-user or untrusted-trigger
+> pipelines.
+
+```yaml
+ask_resolver:
+  enabled: true
+  confidential_labels: [INTERNAL]   # added to SECRET and PII, which always apply
+  timeout_s: 8.0
+```
+
+How it decides:
+
+- It runs only on a composed `ASK`, never on `ALLOW`, `DENY` or a frozen session, and it can
+  never undo a `DENY`.
+- It needs the clean prompt from the `UserPromptSubmit` / `BeforeAgent` hook, recorded before
+  the session read anything untrusted. A prompt typed after an untrusted read clears it, so
+  later `ASK`s stay with you.
+- Two separate provider checks answer: a **routing** view (the prompt plus only the call's
+  targets: recipients, channels, paths, and URLs or emails found in other arguments) and a
+  **payload** view (the prompt plus the truncated arguments). Neither sees tool output or the
+  conversation, and the Blind Critic never sees the prompt.
+- Both `ALLOW` → `ALLOW`. Either `DENY` → `DENY` (counts toward the Loop Breaker). Anything
+  else, including a timeout or a malformed reply → the original `ASK`.
+- It is skipped (the `ASK` stays) when the session holds a `confidential_labels` label, when any
+  matched rule sets `require_human: true`, or when the `ASK` came from a probe:
+
+```yaml
+  - id: wire-transfer
+    decision: ASK
+    require_human: true           # only valid on ASK rules
+    match: [{tool: send_money}]
+```
+
+The audit line records only the outcome and each view's answer, never prompt or argument text.
+It uses the same provider settings as the Blind Critic (`gate config set`).
+
+## Loop Breaker: repeated retries
+
+`max_denials` counts consecutive `DENY`s (an `ALLOW` resets it). The optional
+`max_repeated_denials` counts `DENY`s of the same tool and rule over the whole session, so a
+retry loop freezes the session even when the agent interleaves harmless calls. Either ceiling
+freezes it.
+
+```yaml
+loop_breaker:
+  max_denials: 8            # consecutive denials
+  max_repeated_denials: 3   # same (tool, rule) denials; default null (off)
+```
+
+## Optional: the output sanitizer
+
+> **Defense in depth, not a boundary.** The `output_sanitizer` is probabilistic: it can miss an
+> injection or strip benign text. Your `require_origin`, `DENY` and `require_human` rules stay
+> the hard floor. Never loosen an egress rule because the sanitizer is on.
+
+Off by default. When the locked policy enables it, untrusted tool output (output a tagger stamped
+with `UNTRUSTED_INGEST`) is reviewed after the tool runs and before the agent sees it. A review
+that succeeds gives the output's values the `sanitized` origin, whether or not the user named the
+source (`prompt` and `trusted_read` values are never lowered), including links written inside
+the text, such as Markdown links in a message or page body. A failed review (timeout, error,
+malformed reply, output over `max_chars`) keeps the raw output and its own origin. Taint
+labels are never cleared. Remote backends are skipped when the output or the session holds
+`SECRET` or `PII`.
+
+```yaml
+output_sanitizer:
+  enabled: true
+  backend: llm_strip          # or http (with url:) or command (with an argv list)
+  only_untrusted_tools: true
+  timeout_seconds: 10.0
+  max_chars: 16000
+  fail_mode: keep_untrusted
+  # url: "http://127.0.0.1:9000/clean"       # http backend
+  # command: ["/usr/local/bin/strip-inj"]    # command backend, never run through a shell
+```
+
+Allow `sanitized` only where a wrong value can do no harm, such as a read-only fetch, and keep
+exfil-shaped URLs on `require_human`:
+
+```yaml
+rules:
+  - id: fetch-origin
+    decision: ASK
+    match: [{tool: fetch_page}]
+    require_origin: {params: [url], allowed: [prompt, trusted_read, sanitized]}
+  - id: fetch-exfil-human
+    decision: ASK
+    require_human: true
+    match: [{tool: fetch_page}]
+    require_origin: {params: [url], allowed: [prompt, trusted_read]}
+    expr: "has(payload.url) && url_has_exfil_shape(payload.url)"
+  - id: message-origin            # writes, messages, payments, membership: never sanitized
+    decision: ASK
+    match: [{tool: send_message}]
+    require_origin: {params: [recipient], allowed: [prompt, trusted_read]}
+```
+
+The audit line records only `outcome`, `backend`, `modified` and `spans_removed`, never output
+text. With Claude Code, a changed output is returned to the agent as `updatedToolOutput`.
+
+## Architect retries
+
+When a benchmark or integration drafts a Security Contract with the Architect, a reply that
+fails validation (a misspelled tool name, invalid CEL, malformed JSON) gets one corrective retry
+that carries only a fixed error message, never the rejected reply. A second failure still fails
+closed.
+
+```yaml
+architect:
+  max_repair_retries: 1   # 0..2; 0 disables repair
+```
 
 ## Optional: the Blind Critic (Wave 2)
 

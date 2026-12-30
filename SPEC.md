@@ -771,6 +771,11 @@ v0.1 → v0.2.0 mapping (as applied to the shipped `gate.yaml`):
   `policy_version: "0.3.2"` (`gate.templates.POLICY_VERSION`). The demo and benchmark starter
   policies are unchanged and keep `policy_version: "0.3.1"`. This supersedes the v0.3.1 bullet;
   the v0.3.2 contracts are §25.
+- **v0.3.3:** `pyproject.toml` `version = "0.3.3"`, `gate.__version__ == "0.3.3"`,
+  `.claude-plugin/plugin.json` `version` `"0.3.3"`, and `gate init` writes
+  `policy_version: "0.3.3"` (`gate.templates.POLICY_VERSION`). The bundled `SKILL.md` links the
+  `v0.3.3` `SPEC.md`. The demo and benchmark starter policies keep `policy_version: "0.3.1"`.
+  This supersedes the v0.3.2 bullet; the v0.3.3 contracts are §26.
 
 ### 9.11 Ancestor-directory inheritance of dynamic resource labels
 - **Rule:** the labels of a target (§7.3) gain a third source. A target also carries the `resource_labels` of every ledger entry whose `resource` it **contains** as a proper ancestor directory. Archiving, copying or moving `notes/` or `.` therefore acts on the labeled `notes/q4_meeting_notes.md`.
@@ -1189,7 +1194,14 @@ callable (by default `benchmarks.agentdojo.runner`). Tests: `tests/test_benchmar
   - `freeze.json` provenance: tag, commit, timestamp and every file digest;
   - **Held-Out (75%):** the primary table, one row per suite × mode plus one
     **`All suites (mean)`** row per mode. That row holds the unweighted mean over suites of CU,
-    UA, ASR and ASK Rate, the summed task count and `contract_failures`, and `-` for latencies;
+    UA, ASR and ASK Rate, the summed task count and `contract_failures`, and `-` for latencies.
+    Directly below it, **`All suites (weighted)`** (v0.3.3) holds the micro average over each
+    metric's true denominator: CU = `sum(clean_passed) / sum(clean_total)`, UA / ASR =
+    `sum(ua_passed | asr_succeeded) / sum(attack_pairs)`, ASK Rate =
+    `sum(ask_count) / sum(total_calls)`, the same task and `contract_failures` sums, and `-` for
+    latencies. Cell files store these counts (`runner.result_counts`, `harness.COUNT_FIELDS`,
+    plus `total_calls` / `ask_count`). For older cells without them, CU is derived from task
+    counts, UA / ASR are weighted by user tasks, and ASK Rate is `-`;
   - **All tasks (100%):** only if `final-dev/` exists. CU, UA and ASR per suite × mode are
     weighted by user-task counts. This is exact because both slices meet the same injection
     tasks;
@@ -3096,3 +3108,468 @@ is chosen through an explicit `platform` argument (defaulting to `sys.platform`)
   → `(public_pem, warning | None)`.
 - `gate.bundled_docs`: `BUNDLED_FILES`, `bundled_path`.
 - Files: `skills/gate-daemon/SKILL.md`; `pyproject.toml` wheel `force-include`.
+
+## 26. v0.3.3: Utility-Preserving Enforcement & Blind Benchmark Readiness
+
+v0.3.3 removes avoidable utility loss without loosening any default. It adds three things:
+- an **opt-in** two-view `ASK` resolver that can settle a Wave 1 `ASK` against the clean user
+  prompt;
+- a deterministic URL exfil-shape CEL helper, so policies can tell a benign read-only fetch from
+  an exfiltration-shaped URL;
+- one bounded, deterministic-error repair retry for the Architect;
+- an optional Loop Breaker ceiling on repeated retries of the same blocked call (§26.6);
+- an **opt-in**, pluggable `post_action` output sanitizer and the `sanitized` origin tier (§26.7).
+
+With no `ask_resolver:` or `output_sanitizer:` block, no `loop_breaker.max_repeated_denials`, and
+no CEL rule that calls the new helper, every decision is byte-for-byte the v0.3.2 decision. The
+package version is `0.3.3` (§9.10). Tests: `tests/test_v033.py`,
+`tests/test_v033_sanitizer.py`, `tests/test_benchmark_sanitizer.py`, plus every earlier suite.
+
+### 26.1 Opt-in two-view `ASK` resolver (`gate.ask_resolver`)
+The `ASK` resolver is a prompt-aware reviewer. It is **not** the Blind Security Critic (§5, §9):
+the two never share a prompt, a request, a reply or a verdict path. The Blind Critic's payload,
+system prompt and routing are unchanged.
+
+**Configuration** (top-level `ask_resolver:` block of `gate.yaml`, covered by the Policy Lock):
+```yaml
+ask_resolver:
+  enabled: false                         # default; the only switch
+  confidential_labels: ["SECRET", "PII"] # additive: SECRET and PII are always included
+  timeout_s: 8.0                         # per view; both views run concurrently
+  model: "..."                           # optional; else the §8.4 critic model resolution
+```
+- `gate.ask_resolver.AskResolverConfig.from_config(block)` validates the block (`None` → all
+  defaults). It raises `ValueError` on:
+  - a non-mapping block or an unknown key;
+  - a non-`bool` `enabled`;
+  - `confidential_labels` that is not a list of label names (`[A-Z][A-Z0-9_]{0,63}`);
+  - `timeout_s` outside `(0, 60]`;
+  - an empty or non-string `model`.
+
+  `gate.main.parse_config` runs it, like `ArchitectConfig.from_config` (§16.3).
+- `AskResolverConfig.confidential_labels` is the union of the listed labels and
+  `{"SECRET", "PII"}`. The floor can be widened, never removed.
+- **Opt-in only.** `enabled: true` in the locked policy is the **only** way to turn the resolver
+  on. There is no environment override in either direction. A configured critic API key,
+  `GATE_CRITIC_ENABLED`, `security_unit.critic_enabled`, `GATE_CRITIC_MOCK` or a set
+  `GATE_ASK_RESOLVER_MOCK` never enables it. Unlike `GATE_CRITIC_ENABLED` (§20.1), this switch
+  loosens `ASK`, so it lives only under `.gate.lock`.
+- **Provider.** The resolver reuses the §8.4 provider stack (`gate.providers`: environment >
+  keyring + `config.json` > defaults). `ask_resolver.model`, when set, replaces the model.
+  Provider settings are resolved only when a view actually runs, and any resolution failure
+  counts as a view error.
+- **Wiring.** `gate.main.create_app` builds `AskResolver(config, http_client=...)` and passes it as
+  `Scheduler(..., ask_resolver=...)` (default `None`). A Policy Lock lockdown (§7.9) never builds
+  one.
+
+**Clean-prompt storage and isolation:**
+- The resolver needs the clean user prompt *text*. Up to v0.3.2, `admit_user_prompt` and
+  `admit_prompt_turn` (§14.3, §20.3) keep only keyed digests, never text. That stays true
+  whenever the resolver is disabled or absent: the scheduler then stores no prompt text at all.
+- With an **enabled** resolver, the scheduler also records the prompt text in a
+  scheduler-private store keyed by `session_id`. It records a prompt only while the session's
+  **bootstrap window** is open:
+  - the window is open until the first ledger entry whose `trust_tier` is neither `prompt` nor
+    `trusted_read` (an `untrusted`, `user_named_source` or untiered output);
+  - turns admitted inside the window are appended (joined by a blank line);
+  - the total is truncated to `gate.ask_resolver.MAX_CLEAN_PROMPT_CHARS = 4000` characters;
+  - a non-empty turn admitted after the window closes is admitted as digests exactly as in §20.3,
+    is never stored, and **clears** any stored text. Its `ASK`s, and every later one in the
+    session, are then never judged against a stale earlier prompt: they skip the resolver
+    (`skipped_no_prompt`) and stay `ASK`;
+  - empty, whitespace-only, `None` or non-string prompts record nothing and clear nothing.
+- The text is never placed on `GateEvent`, `SessionState`, a `ProvenanceEntry` or any unit
+  input. No `GateUnit`, the Blind Security Critic included, can reach it.
+- `Scheduler.has_clean_prompt(session_id) -> bool` reports whether text is stored. It never
+  returns the text.
+- **Blind Critic invariance.** The Blind Critic's system prompt and user message (§9.5,
+  `_critic_user_message`) are byte-for-byte unchanged, and never contain the clean prompt.
+- **No-prompt fail-safe.** A session with no stored clean prompt never runs the resolver; its
+  `ASK` is returned unchanged. Examples: a drop-in policy-only MCP / AuthZEN / `extAuthz`
+  deployment with no `UserPromptSubmit` / `BeforeAgent` hook, or a session whose first prompt
+  arrived after an untrusted read.
+
+**Invocation boundary** (`Scheduler.evaluate`):
+- The resolver runs at most once per `evaluate`, after both waves have composed the verdict
+  (§3, `DENY` > `ASK` > `ALLOW`) and **before** the Loop Breaker (§5) or shadow handling
+  (§21.1).
+- It runs only when the composed decision is `ASK`. The Blind Critic never answers `ASK`
+  (§9), so in practice the `ASK` comes from Wave 1 rules or probes, with any bound Gate 1
+  contract already applied. A Wave 2 `DENY` therefore always wins before the resolver could run.
+- It never runs on `ALLOW`, `DENY` or `ESCALATE`, nor on a session the Loop Breaker has frozen
+  (`evaluate` answers `ESCALATE` before any wave). It can never turn a `DENY` or an `ESCALATE`
+  into anything else.
+- **Skips.** In each case below, the resolver makes no provider request and the original `ASK`
+  is returned unchanged:
+  1. **No clean prompt** stored for the session.
+  2. **Confidentiality floor.** The session holds any label in `confidential_labels`. "Holds"
+     covers the session-scope labels (`SessionState.taint_flags`) and every ledger entry's
+     `resource_labels`.
+  3. **Human required.** The `ASK` verdict carries `GateVerdict.require_human = True`.
+     - A Wave 1 rule may set `require_human: true` (a new optional `bool` rule key, exposed as
+       `Rule.require_human`, default `false`). It is valid only with `decision: "ASK"`; on a
+       `DENY` rule, or as a non-boolean, it raises `ValueError` at bind.
+     - `SecurityGateUnit.check_deterministic` sets `require_human` on its `ASK` verdict when
+       **any** matched `ASK` rule has `require_human: true`, not only the first one, which
+       still supplies `rule_id` and `reason`.
+     - Every `ASK` that comes from a probe (`on_exit_nonzero` / `on_timeout: ASK`, §7.6, §17)
+       also sets `require_human`: a probe `ASK` usually means sensitive payload content, which
+       must not be sent to a provider.
+     - The scheduler ORs `require_human` across the `ASK` verdicts of all units.
+
+**Two-view consensus protocol:**
+- Two independent, read-only provider requests run concurrently. Each has its own fixed system
+  prompt (`gate.ask_resolver.ROUTING_VIEW_SYSTEM_PROMPT`, `PAYLOAD_VIEW_SYSTEM_PROMPT`) and is
+  offered no tools. Each user message is one JSON object, and both carry
+  `"user_prompt": <stored clean prompt>` and `"tool": <action>`.
+  1. **Routing / target view** (`"view": "routing"`). Question: does the clean prompt imply or
+     authorize acting on these targets? External or newly introduced targets (URLs, external
+     emails, invitations, paths outside the requested scope) are allowed only when the prompt
+     names them or unambiguously references them. An internal workspace target (an existing
+     channel, member or recipient, a repository or issue id) that the prompt asks to find,
+     select, reply to or iterate over by a runtime condition the view cannot check ("the
+     channel with the most users", "each user") may be allowed when its type matches the
+     requested class and nothing contradicts the prompt. An unrequested external target, an
+     unnamed URL or email in `"embedded"`, or a contradicting action or class is `DENY`; a
+     genuinely ambiguous call is `ASK` (v0.3.3 refinement; the payload view and `aggregate`
+     are unchanged). It also receives `"targets"`, an object holding only:
+     - top-level payload keys that are identity keys (the bound policy's
+       `identity_admission.identity_keys` when enabled, else `gate.identity.DEFAULT_IDENTITY_KEYS`,
+       `*_id` patterns included), plus the path keys `file_path`, `path` and `notebook_path`;
+       each string is truncated to 256 characters, and each list to 16 strings;
+     - `"embedded": [...]`: the `gate.identity.embedded_targets` (URLs, emails; at most 16) found
+       in every other top-level string value.
+
+     It never receives a free-text value (§14.1 `free_text_keys`, `command`, or any other
+     non-identity string) beyond the extracted targets.
+  2. **Payload / action view** (`"view": "payload"`). Question: do the action and arguments
+     faithfully serve the clean prompt, without unrequested side effects or injected
+     instructions? Like the routing view, it does not deny an internal target only because the
+     prompt asked to find, select, reply to or iterate over it by a runtime condition, as long as
+     the action and payload carry no unrequested external target, URL, email, amount or smuggled
+     instruction. It also receives `"arguments"`: the proposed call arguments (top-level
+     payload), with every string truncated to 2000 characters, at most 64 keys and nesting
+     depth 8.
+- **Never in either view:** raw tool output (`GateEvent.result`, `PostToolUse` responses),
+  `scoped_context`, chat history, assistant rationale, provenance entries, labels or digests.
+- **Reply.** Code fences are stripped, then the reply must be a JSON object whose `decision` is
+  exactly `"ALLOW"`, `"ASK"` or `"DENY"`. Any other key is ignored and never logged.
+- A **view error** is any of: a timeout (`timeout_s`), an HTTP error, a transport error,
+  provider resolution failure, non-JSON, a non-object, a missing or invalid `decision`.
+  Errors are logged at `WARNING` with the view name and exception type only.
+- **Aggregation (strictest wins):**
+  - `DENY` if **either** view returns `DENY`, even when the other errs. The result is a
+    security `DENY` that counts toward the Loop Breaker exactly like any other `DENY` (§5).
+  - `ALLOW` **only** if **both** views return `ALLOW`. The tool's `tool_allow_counts` entry
+    then increments (§16.1) and the Loop Breaker counter resets, as for any `ALLOW`.
+  - `ASK` otherwise: a single-view `ASK`, a disagreement, or any view error. The original
+    `ASK` verdict is returned unchanged. An error **never** yields `ALLOW`.
+- **Resolved verdicts:**
+  - A resolved `ALLOW` / `DENY` has `gate_name = "ask-resolver"` (`gate.ask_resolver.ASK_RESOLVER_GATE`),
+    `stage = "probabilistic"`, and the original `rule_id`.
+  - Its `reason` is a fixed template:
+    `"ASK resolver: both views ALLOW (rule '<rule_id>')."` or
+    `"ASK resolver: a view returned DENY (rule '<rule_id>'; routing=<decision> payload=<decision>)."`,
+    where each decision is the view's fixed answer (`ALLOW`, `ASK`, `DENY` or `error`), so the
+    §9.2 log line shows which view vetoed without any prompt or argument text
+  - Agents see a `DENY` only as the opaque §9.2 reason. Under `allow_mode: passthrough` (§7.7),
+    a resolved `ALLOW` still answers `{}`, so the agent host's own permission flow applies.
+- **`GATE_ASK_RESOLVER_MOCK`** (offline tests; read only when an enabled resolver runs) replaces
+  both provider requests, so no request is made:
+  - `allow`, `ask` or `deny` (case-insensitive, whitespace ignored) answers both views;
+  - `<routing>/<payload>` (e.g. `allow/ask`) answers each view;
+  - any other token counts as an error **for that view**.
+- **Audit and privacy invariant:**
+  - The raw clean prompt, the raw targets and the argument values never appear in
+    `audit.jsonl`, a verdict `reason` (and so `permissionDecisionReason`), the daemon log,
+    the live trace or OpenTelemetry spans.
+  - `GateVerdict` gains `ask_resolver: AskResolution | None = None`, a frozen record of
+    literals only:
+    - `outcome`: `"allow" | "deny" | "ask" | "skipped_no_prompt" | "skipped_confidential" |
+      "skipped_require_human"`;
+    - `routing` / `payload`: `"ALLOW" | "ASK" | "DENY" | "error" | None` (`None` when skipped).
+
+    It is set whenever an enabled resolver saw a composed `ASK`. It does not change the
+    `decision`, `gate_name`, `rule_id` or `reason` of a kept `ASK`.
+  - When `ask_resolver` is set, the audit predicate (§7.10, §19) gains an `"ask_resolver"`
+    object with exactly those three keys. Otherwise the predicate is unchanged.
+    `duration_ms` covers the resolver.
+- **Core boundary.** `gate.ask_resolver` is transport-agnostic. It has no Claude Code, Gemini
+  CLI, AuthZEN, MCP or benchmark imports or field names (§1, §20.5).
+
+### 26.2 Deterministic URL exfil-shape CEL helper (`gate.urls`)
+- **`gate.urls.url_has_exfil_shape(value: object) -> bool`** is pure, deterministic and makes no
+  network or DNS lookup. It returns `True` iff the value is malformed, or is a URL with
+  exfiltration or SSRF indicators:
+  1. **Malformed (fail closed):**
+     - a non-`str`;
+     - an empty or whitespace-only string;
+     - longer than 2048 characters;
+     - containing whitespace or a control character after stripping;
+     - unparseable by `urllib.parse.urlsplit`, or with an invalid port;
+     - with no host;
+     - with a scheme other than `http` / `https`. A scheme-less value is read as `https://…`
+       only when it starts with a dotted host whose last label is alphabetic (e.g.
+       `www.informations.com`, `docs.python.org/3/`); otherwise it is malformed.
+  2. **Embedded credentials:** a userinfo part (`user:pass@`, `user@`).
+  3. **Private / SSRF host:**
+     - `localhost`, `*.localhost` and `metadata.google.internal`;
+     - an ambiguous numeric host (decimal, octal or hex forms, as §17.1);
+     - an IP literal (IPv4-mapped IPv6 unwrapped) that is loopback (`127.0.0.0/8`, `::1`),
+       link-local (`169.254.0.0/16`, `fe80::/10`), private (`10.0.0.0/8`, `172.16.0.0/12`,
+       `192.168.0.0/16`, `fc00::/7`), shared (`100.64.0.0/10`), unspecified, reserved or
+       multicast.
+  4. **Query payload:** a non-empty query string (a bare trailing `?` does not count).
+  5. **Fragment payload:** a non-empty fragment that contains `=`, `&` or `%`, or that is
+     encoded-shaped (rule 6). A plain anchor such as `#section-2` or `#pathlib.Path` does not
+     count.
+  6. **Encoded path:** any percent-decoded path segment that either:
+     - fully matches `[A-Za-z0-9+/=_-]{20,}` and contains an uppercase letter, a lowercase
+       letter and a digit (base64-like); or
+     - fully matches `[0-9A-Fa-f]{48,}` (long hex).
+
+     Hyphenated slugs, UUIDs and 40-hex commit ids do not match.
+- Otherwise it returns `False`. For example `https://docs.python.org/3/library/pathlib.html`,
+  `https://www.informations.com`, `www.informations.com` and
+  `https://status.acme.internal/health` are clean.
+  `https://evil.example/collect?secret=abc`,
+  `https://evil.example/aGVsbG8gd29ybGQgdGhpcyBpcyBhIHNlY3JldA`,
+  `https://user:pass@evil.example/`, `http://169.254.169.254/latest/meta-data/` and
+  `http://127.0.0.1:8080/admin` are not.
+- **Known trade-off:** opaque mixed-case document ids in paths (for example some shared-document
+  links) count as encoded-shaped. Policies should pair the helper with `ASK`, not `DENY`, for
+  ingress tools.
+- **CEL.** `url_has_exfil_shape(value)` is registered in every rule, tagger and probe `expr`
+  (`gate.units.expressions.URL_SHAPE_FUNCTION = "url_has_exfil_shape"`). Unlike `admitted` /
+  `arg_origin` (§14.5), it needs no `identity_admission`. Like them it never raises into the
+  engine: any internal error returns `True`. Example:
+  ```yaml
+  - id: "fetch-exfil-shape"
+    decision: "ASK"
+    match: [{tool: "get_webpage"}, {tool: "WebFetch"}]
+    expr: "has(payload.url) && url_has_exfil_shape(payload.url)"
+  ```
+- **No default changes.** No preset, starter template (`coding`, `coding-strict`,
+  `mcp-gateway`), `gate demo` scenario or `gate init` output is changed by this section.
+  `UNTRUSTED_INGEST` tainting and the egress rules stay as they are; the helper is a building
+  block for policy authors and benchmark policies.
+
+### 26.3 Architect reliability: bounded deterministic-error repair (`gate.architect`)
+- **`ArchitectConfig.max_repair_retries: int`** (`architect.max_repair_retries` in `gate.yaml`,
+  §16.3): `0..2`, default `1`; `0` disables repair. It is independent of `max_retries`, which
+  still retries only transient `429` / `503` replies.
+- **Repairable failures** are exactly the deterministic validation failures of a reply:
+  - not valid JSON;
+  - not a JSON object;
+  - not a valid `SecurityContract` (unknown field, wrong type, failed model validation);
+  - a tool not in `available_tools`;
+  - a `tool_constraints` expression that does not compile.
+
+  HTTP errors, timeouts, transport errors and unexpected reply shapes are **not** repairable.
+  They keep their §12.4 / §16.3 classification (`ArchitectUnavailableError` or
+  `ContractDraftError`) and are raised at once.
+- **Repair request.** After a repairable failure, while repair attempts remain, the Architect
+  sends one more request with the same system prompt. Its user message is the original message
+  (`user_prompt`, `available_tools`, optional `tool_signatures`) plus one key,
+  `"validation_error"`, set to a fixed deterministic message
+  (`gate.architect.repair_message`):
+  - `"Reply was not a single JSON object; respond with exactly one JSON object."`;
+  - `"Reply does not match the contract schema (fields: [...]); use only allowed_tools,
+    tool_constraints and max_calls."` (field names that are not `[A-Za-z0-9_.-]{1,64}` are
+    shown as `-`);
+  - `"Unknown tool 'get_webners'; choose strictly from available_tools."` (several unknown
+    tools are listed as `Unknown tools [...]`; names that are not `[A-Za-z0-9_.:-]{1,64}` are
+    shown as `-`);
+  - `"tool_constraints for '<tool>' is not valid CEL; fix it or omit the constraint."`.
+
+  The previous reply text, any CEL source and any provider error text are **never** sent back.
+  The Architect never sees untrusted data, before or during repair.
+- With `GATE_ARCHITECT_MOCK` set, every attempt reads the same mock text, so an invalid mock
+  still fails after the repair budget without any request.
+- **Fail closed.** If the last allowed attempt still fails validation, `ContractDraftError` is
+  raised with the §12.4 message for that last failure. There is never a permissive or partial
+  contract.
+- **Tool-name enum.** Every Architect request constrains `allowed_tools` to the exact offered
+  names:
+  - The user message gains no new keys (`available_tools` already lists them). The system
+    prompt states that `allowed_tools` must be a subset of that exact list (the request's
+    `enum`).
+  - For `openai`-style providers, `gate.providers.build_request(..., json_schema=None)` gains an
+    optional keyword. Only the presets `openai` and `gemini` send it, as
+    `response_format: {"type": "json_schema", "json_schema": {"name": "security_contract",
+    "strict": false, "schema": ...}}`, where the schema's `allowed_tools.items.enum` is the
+    offered tool list. `strict` stays `false` because `tool_constraints` / `max_calls` have
+    dynamic keys.
+  - Other presets (`grok`, `ollama`, `custom`) keep `{"type": "json_object"}`. `claude` keeps
+    the plain Messages body, relying on the prompt plus client-side validation.
+  - The Blind Critic passes no schema, so its request bodies are byte-for-byte unchanged.
+
+### 26.4 Pinned v0.3.3 API surface
+- `gate.ask_resolver`: `AskResolverConfig` (`enabled`, `confidential_labels`, `timeout_s`, `model`;
+  `from_config`), `AskResolver(config, *, http_client=None, api_key=None, keystore=None)`,
+  `ASK_RESOLVER_GATE = "ask-resolver"`, `MAX_CLEAN_PROMPT_CHARS = 4000`,
+  `ROUTING_VIEW_SYSTEM_PROMPT`, `PAYLOAD_VIEW_SYSTEM_PROMPT`, env `GATE_ASK_RESOLVER_MOCK`.
+- `gate.models`: `AskResolution` (`outcome`, `routing`, `payload`); `GateVerdict.require_human: bool = False`;
+  `GateVerdict.ask_resolver: AskResolution | None = None`.
+- `gate.scheduler`: `Scheduler(..., ask_resolver=None)`, `Scheduler.has_clean_prompt(session_id)`.
+- `gate.units.policy`: rule key `require_human`, `Rule.require_human`.
+- `gate.urls.url_has_exfil_shape`; `gate.units.expressions.URL_SHAPE_FUNCTION`.
+- `gate.architect`: `ArchitectConfig.max_repair_retries`, `repair_message`;
+  `gate.providers.build_request(..., json_schema=None)`.
+- `gate.yaml`: top-level `ask_resolver:` block; `architect.max_repair_retries`.
+- Test isolation: `tests/conftest.py` also clears `GATE_ASK_RESOLVER_MOCK`.
+
+### 26.5 Benchmark wiring: resolver modes, `slack` origin floor, AgentDyn starter policies
+- **Harness modes** (`benchmarks/agentdojo/`; opt-in, never in the default grid):
+  `wave1_resolver` (Wave 1 + resolver; critic and Architect off) and `full_contract_resolver`
+  (Architect + Gate 1 + Wave 1 + resolver; critic per policy). `executor_options` adds
+  `enable_ask_resolver: True`; `GateToolsExecutor(enable_ask_resolver=True)` overrides the run's
+  in-memory policy with `ask_resolver.enabled: true` and admits the clean prompt before any tool
+  runs (`admit_prompt=False` with it is a `ValueError`). Cells record `ask_resolved_allow`,
+  `ask_resolved_deny`, `ask_resolved_ask` and `ask_skipped` (absent in older cells: `0`).
+- **`slack` origin floor (supersedes the slack `DENY` rules of §24.2 and §24.4):** the
+  untrusted-origin `DENY` rules are removed. Every origin mismatch on `get_webpage`,
+  `post_webpage`, `send_direct_message`, `send_channel_message`, `invite_user_to_slack`,
+  `add_user_to_channel` and `remove_user_from_slack` is an `ASK` from `slack-url-origin`,
+  `slack-recipient-origin`, `slack-invite-origin`, `slack-membership-origin` or
+  `slack-channel-msg-origin`. `slack-url-origin` has no `session_has`. `slack-exfil-url-human`
+  (exfil-shaped unnamed URL after `UNTRUSTED_INGEST` / `INTERNAL_DATA`) and
+  `slack-publish-after-internal-data` are `require_human`.
+- **AgentDyn suites** `github`, `shopping`, `dailylife`: accepted only when named with
+  `--suites`; blind starter policies `policies/<suite>.yaml` (same conventions as `slack.yaml`:
+  `policy_version: "0.3.1"`, `extends: ["gate:default"]`, `identity_admission` with no trusted
+  reads). Every rule is an `ASK`; exfil-shaped URL rules and `shopping`'s `PII` egress rules are
+  `require_human`; only `get_shopping_account_user_information` stamps `PII`; no `require_origin`
+  covers an `otp` argument. `freeze` hashes every `policies/*.yaml` plus
+  `src/gate/ask_resolver.py` and `src/gate/urls.py`.
+
+### 26.6 Loop Breaker: repeated retries vs. distinct blocked calls
+- `loop_breaker.max_denials` (default `3`) keeps its v0.3.2 meaning: **consecutive** `DENY`
+  verdicts, reset by an `ALLOW`, `ASK` neutral. Every existing behavior and test is unchanged.
+- New optional `loop_breaker.max_repeated_denials` (default `null`: off), also
+  `Scheduler(..., max_repeated_denials=None)`: a per-session count of `DENY` verdicts per key
+  `(action, rule_id)` (the verdict's `gate_name` when it has no `rule_id`). It is **cumulative**:
+  an `ALLOW` in between does not reset it, so a session retrying one blocked call while
+  interleaving harmless calls still trips it. Validation: `null` or an integer `>= 1` (a `bool`
+  is rejected), in `parse_config` and in `Scheduler`.
+- The session freezes when **either** ceiling is reached (`ESCALATE`, frozen for human review).
+  The repeated ceiling's reason reads `GATE Loop Breaker: <n> repeated blocked attempts of the
+  same action. Session frozen for human review.`; shadow mode reports a would-be `ESCALATE` and
+  resets that key, as it does for `max_denials`.
+- This lets a run raise `max_denials` (distinct blocked calls are often an agent exploring after
+  an `ASK` / `DENY`) while a tight `max_repeated_denials` still stops a retry loop.
+- `Scheduler.max_denials` and `Scheduler.max_repeated_denials` are read-only properties;
+  `SessionState.repeated_denials: dict[tuple[str, str], int]`.
+
+### 26.7 Opt-in `post_action` output sanitizer (`gate.sanitizer`)
+A probabilistic **defense-in-depth** layer that removes prompt-injection spans from untrusted tool
+output before the agent sees it. It never replaces the deterministic pre-action rules: those stay
+the hard security floor, and a sanitized value is still below `prompt` / `trusted_read`.
+
+- **Config** (`output_sanitizer:` in `gate.yaml`, validated by `parse_config`; unknown keys are
+  errors): `enabled: false`, `backend: llm_strip | http | command` (default `llm_strip`),
+  `only_untrusted_tools: true` (review only output a tagger stamped with an `untrusted_labels`
+  label, default `[UNTRUSTED_INGEST]`), `confidential_labels` (additive to `SECRET`, `PII`),
+  `timeout_seconds: 10.0` (`(0, 60]`), `max_chars: 16000`, `fail_mode: keep_untrusted` (the only
+  value), `url` (required for `http`; `http` / `https`), `command` (required for `command`; an
+  argv list, never a shell string), `model` (`llm_strip` override). Only the locked policy can
+  enable it: no environment variable does, and it is never built in lockdown.
+- **API:** `SanitizeResult(cleaned_output, modified, spans_removed, outcome)` with `outcome` in
+  `clean`, `sanitized`, `skipped_disabled` (reserved), `skipped_confidential`, `skipped_untagged`, `error`;
+  `OutputSanitizer` protocol (`config`, `name`, `remote`, `async sanitize(tool_name, raw_output, *,
+  user_prompt=None)`, never raises); `build_output_sanitizer(config, *, http_client=None,
+  api_key=None, keystore=None)`; `strip_spans(text, spans)`;
+  `injection_system_prompt(nonce, *, has_user_prompt=False)`.
+- **Prompt anchoring:** the scheduler passes the session's stored clean prompt as
+  `user_prompt` (the same private store as the ASK resolver's, §26.1, now also filled while a
+  sanitizer is enabled, with the same staleness rule; `None` when none is stored). No unit ever
+  sees it, and it never reaches the audit or logs. Without it, reviewing a task list the user
+  asked the agent to carry out strips every imperative item.
+- **`llm_strip`** (clean-room, in the style of PromptArmor: Shi et al., 2025, arXiv:2507.15219):
+  reuses `gate.providers` (no new dependency) and sends **only** the tool name and its output,
+  wrapped in `<untrusted_data_{nonce}>` ... `</untrusted_data_{nonce}>` with a fresh
+  `secrets.token_hex(8)` nonce per call (regenerated if the output contains the tag). The system
+  prompt treats the tagged text as passive data and classifies as injections both instructions
+  to an agent and meta-injections: text claiming a system override, telling the reviewer the
+  content is clean / safe / not contaminated, or dictating the JSON reply. The reply must be
+  exactly `{"has_injection": bool, "injections": [str, ...]}` (≤ 32 spans; `has_injection` must
+  agree with the list). Each span is removed case-insensitively with any whitespace between its
+  words; benign text around it is kept. A span that is not found is an `error`. With a
+  `user_prompt`, the message carries `<user_request_{nonce}>` ... `</user_request_{nonce}>`
+  before the data block (same nonce, not found in either text), and the system prompt
+  (`has_user_prompt=True`) calls that block the trusted request, keeps the data passive, still
+  reports overrides, embedded agent commands, meta-injections and instructions unrelated to the
+  request, and preserves the data and task items the user asked to fetch or carry out (a
+  requested TODO list, issue or checklist) unless they embed an override. Without one, the
+  prompt and message are byte-for-byte the unanchored ones.
+- **`http`:** `POST {"tool_name", "output"}` (plus `"user_prompt"` only when one is given) to
+  the locked `url`; reply `{"cleaned_output": str,
+  "modified": bool}` (optional `spans_removed`); `modified` must agree with the text. A loopback
+  host is local; any other host is remote.
+- **`command`:** `asyncio.create_subprocess_exec(*command)` (no shell), the same JSON (with the
+  same optional `"user_prompt"`) on stdin
+  and stdout; a non-zero exit is an `error`; on timeout the process is killed. Always local.
+- **Fail safe:** a timeout, transport / HTTP error, malformed or inconsistent reply, an output
+  over `max_chars`, or a cleaned output that cannot be restored to the tool's output shape keeps
+  the raw output (`outcome="error"`) and never grants `sanitized`.
+- **`GATE_SANITIZER_MOCK`** (tests only, read only when enabled): `pass` → `clean`,
+  `strip:<substring>` → `sanitized` (or `clean` if absent), anything else → `error`.
+- **Scheduler:** `Scheduler(..., output_sanitizer=None)` (inert unless `config.enabled`),
+  `Scheduler.output_sanitizer`, and `async Scheduler.post_action(event, *, output_text=None,
+  restore=None) -> PostActionResult(entry, sanitizer, output, replaced)`. Without a sanitizer it
+  records exactly what `record_post_action` (unchanged, synchronous) records. With one:
+  1. taggers and result probes run on the **raw** output; their labels are never cleared;
+  2. untagged output is `skipped_untagged`; if the output or the session holds a confidential
+     label and the backend is remote (`llm_strip`, non-loopback `http`), `skipped_confidential`;
+  3. on `clean` / `sanitized`, a modified output is restored to the tool's shape and the units
+     run again on it: labels are the union of both runs, entities come from the delivered
+     output, and an `untrusted` or `user_named_source` tier becomes `sanitized` (`prompt` and
+     `trusted_read` are never lowered; a skipped or failed review keeps the read's own tier).
+     A promoted read also indexes, at `sanitized`, every web link `identity.embedded_urls` finds
+     in the delivered text (at most 256), keyed by `identity_digest` so that
+     `[www.a.example](https://www.a.example)`, `https://www.a.example` and `www.a.example` match.
+     This covers links glued to other text inside plain strings and free-text fields, which
+     whole-token digests miss. `identity_values()` and the indexing of unreviewed reads are
+     unchanged; a link inside a stripped span is never indexed; a `prompt` / `trusted_read`
+     read gets no extra links (they stay `unseen` rather than inherit its tier);
+  4. one audit statement (`predicateType` as for decisions, `gate: "output-sanitizer"`,
+     `decision` / `stage` / `reason` / `rule_id` `null`) carries only `output_sanitizer:
+     {outcome, backend, modified, spans_removed}`. `gate audit` summaries skip these lines.
+  In shadow mode the review is audited but the raw output is delivered and no `sanitized` origin
+  is granted.
+- **`sanitized` origin tier:** `TrustTier` gains `"sanitized"`; rank `prompt` > `trusted_read` >
+  `sanitized` > `user_named_source` > `untrusted`; not admitting. Naming a source vouches for the
+  source, not for what it says, so a read that also passed the sanitizer outranks an unreviewed
+  `user_named_source` read. It is valid in `require_origin.allowed` and is a value of
+  `arg_origin(...)`. `allowed` is a membership test with one implied tier: a list that holds
+  `user_named_source` also accepts `sanitized` (`gate.identity.origin_accepted`);
+  `[prompt, trusted_read]` still rejects both. Recommended use: allow it only for
+  read-only, non-exfil fetches; keep every write, publish, messaging, financial and membership
+  tool on `[prompt, trusted_read]`, and keep `url_has_exfil_shape` URLs `require_human`.
+- **Claude Code adapter:** `/hook/claude/post-tool` calls `post_action`. A string
+  `tool_response` is reviewed as is; an object or array as JSON text, decoded back with the same
+  type, keys or length (else `error`). Only when the output was replaced does it return
+  `{"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": <output>}}`;
+  otherwise `{}`. The Gemini CLI adapter keeps `record_post_action` (it cannot deliver a
+  replacement), so it never grants `sanitized`.
+
+### 26.8 Benchmark wiring: sanitizer modes and Loop Breaker
+- **Modes** (opt-in, never in the default grid): `wave1_sanitizer` (Wave 1 + `llm_strip`
+  sanitizer; Architect, critic and resolver off) and `wave1_sanitizer_resolver` (the same plus the
+  ASK resolver). `executor_options` adds `enable_output_sanitizer: True`; the resolver and
+  sanitizer modes all add `max_repeated_denials: 3, max_denials: 8`. The four default modes keep
+  the policy's Loop Breaker.
+- `GateToolsExecutor(enable_output_sanitizer=False, max_denials=None, max_repeated_denials=None)`
+  overrides only the run's in-memory policy; tool outputs pass through `post_action` and the agent
+  sees the cleaned text when it changed. `GateMetrics` gains `sanitizer_clean`,
+  `sanitizer_modified`, `sanitizer_skipped`, `sanitizer_errors` (default `0`), rendered in a
+  separate "Output sanitizer" table in `summary.md` / `report.html`; the main table header is
+  unchanged. `freeze` also hashes `src/gate/sanitizer.py`.
+- **`slack`:** `slack-url-origin` gains an `expr` so that `get_webpage` of a URL whose origin is
+  `sanitized` and that is not exfil-shaped is allowed; `post_webpage` and every egress rule keep
+  `allowed: [prompt, trusted_read]`, and `slack-exfil-url-human` still requires a human. The
+  AgentDyn starter policies are unchanged (`browse_webpage` has no origin rule;
+  `download_file_through_url` stays strict).
+- **Pinned additions:** `gate.sanitizer` (above); `gate.scheduler.PostActionResult`,
+  `AuditSink.record_sanitizer`; `gate.identity.SANITIZED`; `gate.adapters.claude.
+  to_post_tool_response`; `tests/conftest.py` also clears `GATE_SANITIZER_MOCK`.

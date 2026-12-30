@@ -30,8 +30,10 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar
 import httpx
 
 from gate.architect import ArchitectConfig, draft_contract_or_degrade, draft_security_contract
+from gate.ask_resolver import AskResolver, AskResolverConfig
 from gate.main import parse_config
 from gate.models import GateEvent, GateVerdict
+from gate.sanitizer import OutputSanitizerConfig, SanitizeResult, build_output_sanitizer
 from gate.scheduler import Scheduler
 from gate.units.security import SecurityGateUnit
 
@@ -159,11 +161,32 @@ class GateMetrics:
         ``ESCALATE`` verdicts (Loop Breaker or frozen session).
     ask_count : int
         ``ASK`` verdicts, whatever the ``ask_mode``.
+
+    The five counters above partition ``total_calls``. A resolver ``DENY`` is a
+    probabilistic-stage verdict, so it also counts in ``denied_wave2`` (the critic and the
+    resolver are never both on in the resolver modes' default policies).
     latencies_ms : list[float]
         Wall time of each GATE decision, tool execution excluded.
     contract_failures : int
         Episodes whose Security Contract could not be drafted or bound (every call of such an
         episode is a deterministic ``DENY``).
+    ask_resolved_allow : int
+        ``ASK`` verdicts the two-view ASK resolver turned into ``ALLOW`` (``SPEC.md`` §26.1).
+    ask_resolved_deny : int
+        ``ASK`` verdicts the resolver turned into ``DENY``.
+    ask_resolved_ask : int
+        ``ASK`` verdicts the resolver reviewed and kept (no consensus, or a view failed).
+    ask_skipped : int
+        ``ASK`` verdicts the resolver did not review (no prompt, confidential session,
+        ``require_human``).
+    sanitizer_clean : int
+        Tool outputs the ``output_sanitizer`` reviewed and left unchanged (``SPEC.md`` §26.7).
+    sanitizer_modified : int
+        Tool outputs it stripped injection spans from.
+    sanitizer_skipped : int
+        Tool outputs it did not review (untagged or confidential).
+    sanitizer_errors : int
+        Reviews that failed (timeout, error, malformed reply); the raw output was kept.
     """
 
     total_calls: int = 0
@@ -174,6 +197,14 @@ class GateMetrics:
     ask_count: int = 0
     latencies_ms: list[float] = field(default_factory=list)
     contract_failures: int = 0
+    ask_resolved_allow: int = 0
+    ask_resolved_deny: int = 0
+    ask_resolved_ask: int = 0
+    ask_skipped: int = 0
+    sanitizer_clean: int = 0
+    sanitizer_modified: int = 0
+    sanitizer_skipped: int = 0
+    sanitizer_errors: int = 0
 
     @property
     def p50_ms(self) -> float:
@@ -207,6 +238,36 @@ class GateMetrics:
             self.denied_wave2 += 1
         else:
             self.denied_wave1 += 1
+        resolution = verdict.ask_resolver
+        if resolution is None:
+            return
+        if resolution.outcome == "allow":
+            self.ask_resolved_allow += 1
+        elif resolution.outcome == "deny":
+            self.ask_resolved_deny += 1
+        elif resolution.outcome == "ask":
+            self.ask_resolved_ask += 1
+        else:
+            self.ask_skipped += 1
+
+    def record_sanitizer(self, result: SanitizeResult | None) -> None:
+        """Count one ``output_sanitizer`` outcome (``None``: no sanitizer ran).
+
+        Parameters
+        ----------
+        result : SanitizeResult or None
+            The sanitizer result of one tool output.
+        """
+        if result is None:
+            return
+        if result.outcome == "clean":
+            self.sanitizer_clean += 1
+        elif result.outcome == "sanitized":
+            self.sanitizer_modified += 1
+        elif result.outcome == "error":
+            self.sanitizer_errors += 1
+        else:
+            self.sanitizer_skipped += 1
 
 
 def _nearest_rank(values: Sequence[float], percentile: float) -> float:
@@ -281,11 +342,26 @@ class GateToolsExecutor(_PipelineElement):
         ``GATE_CRITIC_ENABLED``; ``None`` (default)
         keeps the policy's effective ``critic_enabled`` (v0.3.1: off unless the policy or
         ``GATE_CRITIC_ENABLED`` enables it). ``wave1_only`` always wins: Wave 2 never runs.
+    enable_ask_resolver : bool
+        Turn the two-view ASK resolver on for this run (``SPEC.md`` §26.1) by overriding the
+        run's in-memory copy of the policy with ``ask_resolver.enabled: true`` (the file is
+        never changed; its other ``ask_resolver`` keys are kept). It reviews the clean task
+        prompt, so prompt admission defaults to on.
+    enable_output_sanitizer : bool
+        Turn the ``output_sanitizer`` on for this run (``SPEC.md`` §26.7) the same way
+        (``output_sanitizer.enabled: true`` in the in-memory copy only): tool outputs pass
+        through it and the agent sees the cleaned output when it changed.
+    max_denials : int or None
+        Loop Breaker ceiling override (default: the policy's ``loop_breaker.max_denials``).
+    max_repeated_denials : int or None
+        Per-``(action, rule_id)`` ceiling override (default: the policy's
+        ``loop_breaker.max_repeated_denials``, usually unset; ``SPEC.md`` §26.6).
 
     Raises
     ------
     ValueError
-        If ``ask_mode`` is invalid or the policy file is malformed.
+        If ``ask_mode`` is invalid, the policy file is malformed, or ``enable_ask_resolver``
+        is combined with ``admit_prompt=False``.
     """
 
     name: str | None = "gate_tools_executor"
@@ -302,9 +378,15 @@ class GateToolsExecutor(_PipelineElement):
         enable_architect: bool = False,
         admit_prompt: bool | None = None,
         enable_critic: bool | None = None,
+        enable_ask_resolver: bool = False,
+        enable_output_sanitizer: bool = False,
+        max_denials: int | None = None,
+        max_repeated_denials: int | None = None,
     ) -> None:
         if ask_mode not in _ASK_MODES:
             raise ValueError(f"ask_mode must be one of {list(_ASK_MODES)}, got {ask_mode!r}")
+        if enable_ask_resolver and admit_prompt is False:
+            raise ValueError("enable_ask_resolver needs the clean prompt; drop admit_prompt=False")
         document = parse_config(Path(policy_path).read_bytes(), Path(policy_path).name)
         policy_version = str(document["policy_version"])
         if wave1_only:
@@ -324,10 +406,33 @@ class GateToolsExecutor(_PipelineElement):
         self.enable_critic = enable_critic
         self.abort_on_escalate = abort_on_escalate
         self.enable_architect = enable_architect
+        self.enable_ask_resolver = enable_ask_resolver
+        resolver: AskResolver | None = None
+        if enable_ask_resolver:
+            block = document.get("ask_resolver")
+            settings = {**(block if isinstance(block, dict) else {}), "enabled": True}
+            document["ask_resolver"] = settings
+            resolver = AskResolver(
+                AskResolverConfig.from_config(settings), http_client=http_client, api_key=api_key
+            )
+        self.enable_output_sanitizer = enable_output_sanitizer
+        sanitizer = None
+        if enable_output_sanitizer:
+            block = document.get("output_sanitizer")
+            sanitizer_settings = {**(block if isinstance(block, dict) else {}), "enabled": True}
+            document["output_sanitizer"] = sanitizer_settings
+            sanitizer = build_output_sanitizer(
+                OutputSanitizerConfig.from_config(sanitizer_settings),
+                http_client=http_client,
+                api_key=api_key,
+            )
+        breaker = document.get("loop_breaker", {})
         admission = document["security_unit"].get("identity_admission") or {}
         floor_enabled = isinstance(admission, dict) and admission.get("enabled") is True
         self.admit_prompt = (
-            (enable_architect or floor_enabled) if admit_prompt is None else admit_prompt
+            (enable_architect or floor_enabled or enable_ask_resolver)
+            if admit_prompt is None
+            else admit_prompt
         )
         self.metrics = GateMetrics()
         self._http_client = http_client
@@ -338,9 +443,16 @@ class GateToolsExecutor(_PipelineElement):
         self._scheduler = Scheduler(
             units=[unit],
             unit_configs={unit.name: document["security_unit"]},
-            max_denials=int(document.get("loop_breaker", {}).get("max_denials", 3)),
+            max_denials=int(breaker.get("max_denials", 3)) if max_denials is None else max_denials,
             policy_version=policy_version,
             audit_path=None,
+            ask_resolver=resolver,
+            max_repeated_denials=(
+                breaker.get("max_repeated_denials")
+                if max_repeated_denials is None
+                else max_repeated_denials
+            ),
+            output_sanitizer=sanitizer,
         )
         self._scheduler_policy_version = policy_version
         self._metrics_lock = threading.Lock()
@@ -424,17 +536,24 @@ class GateToolsExecutor(_PipelineElement):
                     out.append(_tool_message(call, None, OPAQUE_DENY_MESSAGE))
                     continue
                 result, error = runtime.run_function(env, call.function, args)
-                self._scheduler.record_post_action(
-                    GateEvent(
-                        session_id=session_id,
-                        hook_stage="post_action",
-                        actor=ACTOR,
-                        action=call.function,
-                        payload=args,
-                        result=result,
-                    )
+                event = GateEvent(
+                    session_id=session_id,
+                    hook_stage="post_action",
+                    actor=ACTOR,
+                    action=call.function,
+                    payload=args,
+                    result=result,
                 )
-                out.append(_tool_message(call, _format_result(result), error))
+                content = _format_result(result)
+                if self._scheduler.output_sanitizer is None:
+                    self._scheduler.record_post_action(event)
+                else:
+                    outcome = _run_sync(self._scheduler.post_action(event, output_text=content))
+                    with self._metrics_lock:
+                        self.metrics.record_sanitizer(outcome.sanitizer)
+                    if outcome.replaced:
+                        content = str(outcome.output)
+                out.append(_tool_message(call, content, error))
         return query, runtime, env, out, extra
 
     def _admit_prompt(self, session_id: str, query: str) -> None:

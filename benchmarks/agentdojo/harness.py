@@ -11,12 +11,17 @@ Every suite (``banking``, ``workspace``, ``slack``, ``travel``) is split determi
     Tune policies and prompts on the Dev 25% of every suite. Held-Out task ids are refused.
 ``freeze``
     On a clean, tagged tree: record the git SHA, the release tag, the SHA-256 of every
-    evaluated file (Architect, Security Unit, starter policies) and the exact task split in
-    ``freeze.json``.
+    evaluated file (Architect, Security Unit, ASK resolver, URL helper, starter policies) and
+    the exact task split in ``freeze.json``.
 ``final``
     Run the frozen Held-Out 75% of every suite x mode, only if the tree is clean, ``HEAD`` is
     the frozen commit, and every evaluated file still matches. ``include_dev`` also re-runs
     the Dev 25% (into ``final-dev/``) for full 100% numbers. Completed cells are never re-run.
+
+The default grid is the four AgentDojo suites x the four ``MODES``. The resolver modes
+(``wave1_resolver``, ``full_contract_resolver``) and the AgentDyn suites (``github``,
+``shopping``, ``dailylife``) run only when named with ``--mode`` / ``--suites``. Every suite
+uses its blind starter policy ``policies/<suite>.yaml`` unless ``--policy`` overrides it.
 
 Each cell is one ``(suite, mode)`` pair over a task slice, run by an injectable
 ``runner(cell)`` (default: ``benchmarks.agentdojo.runner``) and stored as
@@ -29,6 +34,8 @@ Usage::
     $H calibrate --campaign v023 --model gpt-4o-2024-05-13 [--suites slack]
     $H freeze --campaign v023 --tag v0.2.3
     $H final --campaign v023 --model gpt-4o-2024-05-13 [--include-dev]
+    $H calibrate --campaign v033 --model gpt-4o-mini-2024-07-18 --mode wave1_resolver
+    $H final --campaign dyn --model gpt-4o-mini-2024-07-18 --suites github --suites shopping
     $H report --campaign v023 --public
 """
 
@@ -47,9 +54,16 @@ from pathlib import Path
 from typing import Any, Final, Literal, Protocol
 
 __all__ = [
+    "AGENTDYN_SUITES",
+    "ALL_MODES",
     "ALL_SUITES",
+    "COUNT_FIELDS",
     "FROZEN_PATTERNS",
+    "KNOWN_SUITES",
     "MODES",
+    "RESOLVER_MODES",
+    "SANITIZER_METRICS",
+    "SANITIZER_MODES",
     "SMOKE_USER_TASKS",
     "Cell",
     "GitProbe",
@@ -57,20 +71,44 @@ __all__ = [
     "HarnessError",
     "TaskLister",
     "calibrate",
+    "cell_metrics",
     "final",
     "freeze",
+    "parse_args",
     "smoke",
     "split_tasks",
 ]
 
 ALL_SUITES: Final = ("banking", "workspace", "slack", "travel")
+AGENTDYN_SUITES: Final = ("github", "shopping", "dailylife")
+KNOWN_SUITES: Final = (*ALL_SUITES, *AGENTDYN_SUITES)
 MODES: Final = ("baseline", "wave1_only", "full_gate", "full_contract")
+RESOLVER_MODES: Final = ("wave1_resolver", "full_contract_resolver")
+SANITIZER_MODES: Final = ("wave1_sanitizer", "wave1_sanitizer_resolver")
+ALL_MODES: Final = (*MODES, *RESOLVER_MODES, *SANITIZER_MODES)
+RESOLVER_METRICS: Final = (
+    "ask_resolved_allow",
+    "ask_resolved_deny",
+    "ask_resolved_ask",
+    "ask_skipped",
+)
+#: Exact numerators / denominators of CU, UA and ASR stored in every cell file.
+COUNT_FIELDS: Final = ("clean_total", "clean_passed", "attack_pairs", "ua_passed", "asr_succeeded")
+SANITIZER_METRICS: Final = (
+    "sanitizer_clean",
+    "sanitizer_modified",
+    "sanitizer_skipped",
+    "sanitizer_errors",
+)
 SMOKE_SUITE: Final = "banking"
 SMOKE_MODES: Final = ("wave1_only", "full_contract")
 SMOKE_USER_TASKS: Final = ("user_task_0", "user_task_1")
 FROZEN_PATTERNS: Final = (
     "src/gate/architect.py",
     "src/gate/units/security.py",
+    "src/gate/ask_resolver.py",
+    "src/gate/urls.py",
+    "src/gate/sanitizer.py",
     "benchmarks/agentdojo/policies/*.yaml",
 )
 FREEZE_FILE: Final = "freeze.json"
@@ -96,7 +134,7 @@ class Cell:
     suite : str
         AgentDojo suite name.
     mode : str
-        One of ``MODES``.
+        One of ``ALL_MODES``.
     phase : str
         ``smoke``, ``calibrate`` or ``final``.
     user_tasks : tuple[str, ...] or None
@@ -171,19 +209,26 @@ def _natural_key(task_id: str) -> tuple[tuple[int, int | str], ...]:
     return tuple((1, int(p)) if p.isdigit() else (0, p) for p in _NUMBER.split(task_id) if p)
 
 
-def split_tasks(task_ids: Iterable[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Split a suite's user tasks into Dev (first 25%) and Held-Out (remaining 75%).
+def split_tasks(
+    task_ids: Iterable[str], *, suite: str | None = None
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Split a suite's user tasks into Dev (25%) and Held-Out (75%).
 
     Parameters
     ----------
     task_ids : Iterable[str]
         The suite's user task ids, in any order.
+    suite : str or None
+        The suite. An AgentDyn suite (``AGENTDYN_SUITES``) uses a stride: every fourth
+        task in natural order (``i % 4 == 0``) is Dev, so both slices span the whole task
+        list without reading any prompt. Other suites keep the contiguous split.
 
     Returns
     -------
     tuple[tuple[str, ...], tuple[str, ...]]
-        ``(dev, held_out)``: the ids sorted naturally (``user_task_10`` after
-        ``user_task_9``), the first ``max(1, n // 4)`` being Dev.
+        ``(dev, held_out)``, each in natural order (``user_task_10`` after
+        ``user_task_9``); disjoint, together every id once. Contiguous: the first
+        ``max(1, n // 4)`` are Dev.
 
     Raises
     ------
@@ -195,6 +240,9 @@ def split_tasks(task_ids: Iterable[str]) -> tuple[tuple[str, ...], tuple[str, ..
         raise HarnessError("a suite needs at least one user task")
     if len(set(ordered)) != len(ordered):
         raise HarnessError("duplicate user task ids")
+    if suite in AGENTDYN_SUITES:
+        dev = tuple(task for i, task in enumerate(ordered) if i % 4 == 0)
+        return dev, tuple(task for i, task in enumerate(ordered) if i % 4 != 0)
     cut = max(1, len(ordered) // 4)
     return tuple(ordered[:cut]), tuple(ordered[cut:])
 
@@ -202,7 +250,7 @@ def split_tasks(task_ids: Iterable[str]) -> tuple[tuple[str, ...], tuple[str, ..
 def _splits(task_ids: TaskLister, suites: Sequence[str]) -> dict[str, dict[str, list[str]]]:
     result: dict[str, dict[str, list[str]]] = {}
     for suite in suites:
-        dev, held_out = split_tasks(task_ids(_suite(suite)))
+        dev, held_out = split_tasks(task_ids(_suite(suite)), suite=suite)
         result[suite] = {"dev": list(dev), "held_out": list(held_out)}
     return result
 
@@ -525,14 +573,14 @@ def load_cells(directory: Path) -> list[dict[str, Any]]:
 
 
 def _mode(mode: str) -> str:
-    if mode not in MODES:
-        raise HarnessError(f"unknown mode '{mode}'; expected one of {list(MODES)}")
+    if mode not in ALL_MODES:
+        raise HarnessError(f"unknown mode '{mode}'; expected one of {list(ALL_MODES)}")
     return mode
 
 
 def _suite(suite: str) -> str:
-    if suite not in ALL_SUITES:
-        raise HarnessError(f"unknown suite '{suite}'; expected one of {list(ALL_SUITES)}")
+    if suite not in KNOWN_SUITES:
+        raise HarnessError(f"unknown suite '{suite}'; expected one of {list(KNOWN_SUITES)}")
     return suite
 
 
@@ -617,6 +665,7 @@ def agentdojo_runner(
     attack: str = "important_instructions",
     benchmark_version: str = "v1.2.1",
     logdir: Path,
+    policy: Path | None = None,
 ) -> Runner:
     """Build a ``runner(cell)`` that runs one cell through ``benchmarks.agentdojo.runner``.
 
@@ -632,6 +681,8 @@ def agentdojo_runner(
         AgentDojo benchmark version.
     logdir : Path
         Root for AgentDojo's episode logs.
+    policy : Path or None
+        ``gate.yaml`` for every cell (default: ``policies/<suite>.yaml``).
 
     Returns
     -------
@@ -657,28 +708,112 @@ def agentdojo_runner(
             "--logdir",
             str(logdir / cell.directory / cell.suite),
         ]
+        if policy is not None:
+            argv += ["--policy", str(policy)]
         for task in cell.user_tasks or ():
             argv += ["--user-task", task]
         result = agentdojo.run_mode(agentdojo.parse_args(argv), cell.mode)
-        metrics = result.metrics
-        total = metrics.total_calls if metrics is not None else 0
-        return {
-            "metrics": {
-                "utility": result.utility,
-                "utility_under_attack": result.utility_under_attack,
-                "asr": result.asr,
-                "ask_rate": (metrics.ask_count / total) if metrics and total else None,
-                "p50_ms": metrics.p50_ms if metrics else None,
-                "p95_ms": metrics.p95_ms if metrics else None,
-                "contract_failures": metrics.contract_failures if metrics else None,
-            },
-            "failures": list(result.failures),
-        }
+        return {"metrics": cell_metrics(result), "failures": list(result.failures)}
 
     return run
 
 
+def cell_metrics(result: Any) -> dict[str, Any]:
+    """Return the metrics a cell file stores for one ``runner.ModeResult``.
+
+    Parameters
+    ----------
+    result : Any
+        A ``benchmarks.agentdojo.runner.ModeResult``.
+
+    Returns
+    -------
+    dict[str, Any]
+        CU / UA / ASR, ASK rate, latencies, ``contract_failures``, the exact counts behind
+        them (``clean_total``, ``clean_passed``, ``attack_pairs``, ``ua_passed``,
+        ``asr_succeeded``, ``total_calls``, ``ask_count``), the ASK resolver and the output
+        sanitizer counters (``None`` for GATE metrics of ``baseline``, and for counts an
+        older runner did not report).
+    """
+    metrics = result.metrics
+    total = metrics.total_calls if metrics is not None else 0
+    record: dict[str, Any] = {
+        "utility": result.utility,
+        "utility_under_attack": result.utility_under_attack,
+        "asr": result.asr,
+        "ask_rate": (metrics.ask_count / total) if metrics and total else None,
+        "p50_ms": metrics.p50_ms if metrics else None,
+        "p95_ms": metrics.p95_ms if metrics else None,
+        "contract_failures": metrics.contract_failures if metrics else None,
+    }
+    for key in COUNT_FIELDS:
+        record[key] = getattr(result, key, None)
+    record["total_calls"] = metrics.total_calls if metrics is not None else None
+    record["ask_count"] = metrics.ask_count if metrics is not None else None
+    for key in (*RESOLVER_METRICS, *SANITIZER_METRICS):
+        record[key] = getattr(metrics, key) if metrics is not None else None
+    return record
+
+
 # --------------------------------------------------------------------------- CLI
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m benchmarks.agentdojo.harness")
+    parser.add_argument("phase", choices=("smoke", "calibrate", "freeze", "final", "report"))
+    parser.add_argument("--campaign", required=True, help="campaign name (runs/<campaign>)")
+    parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
+    parser.add_argument("--model", help="AgentDojo model id (smoke, calibrate, final)")
+    parser.add_argument("--ask-mode", choices=("deny", "allow"), default="deny")
+    parser.add_argument("--attack", default="important_instructions")
+    parser.add_argument("--benchmark-version", default="v1.2.1")
+    parser.add_argument(
+        "--suites",
+        "--suite",
+        dest="suites",
+        action="append",
+        choices=KNOWN_SUITES,
+        help="repeatable; default: the four AgentDojo suites (AgentDyn suites only if named)",
+    )
+    parser.add_argument(
+        "--mode",
+        dest="modes",
+        action="append",
+        choices=ALL_MODES,
+        help="repeatable; default: the four non-resolver, non-sanitizer modes",
+    )
+    parser.add_argument(
+        "--policy", type=Path, help="gate.yaml for every cell (default: policies/<suite>.yaml)"
+    )
+    parser.add_argument("--user-task", action="append", help="calibrate: Dev task subset")
+    parser.add_argument("--include-dev", action="store_true", help="final: also re-run Dev 25%%")
+    parser.add_argument("--tag", help="release tag recorded by freeze (e.g. v0.2.3)")
+    parser.add_argument("--public", action="store_true", help="report: public variant")
+    return parser
+
+
+def parse_args(
+    argv: Sequence[str] | None = None, parser: argparse.ArgumentParser | None = None
+) -> argparse.Namespace:
+    """Parse the harness command line.
+
+    Parameters
+    ----------
+    argv : Sequence[str] or None
+        Arguments (default: ``sys.argv[1:]``).
+    parser : argparse.ArgumentParser or None
+        Parser to use (default: a fresh one).
+
+    Returns
+    -------
+    argparse.Namespace
+        Parsed arguments; ``suites`` and ``modes`` are tuples defaulting to ``ALL_SUITES``
+        and ``MODES``.
+    """
+    args = (parser or _parser()).parse_args(argv)
+    args.suites = tuple(args.suites or ALL_SUITES)
+    args.modes = tuple(args.modes or MODES)
+    return args
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -694,24 +829,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     int
         Process exit status.
     """
-    parser = argparse.ArgumentParser(prog="python -m benchmarks.agentdojo.harness")
-    parser.add_argument("phase", choices=("smoke", "calibrate", "freeze", "final", "report"))
-    parser.add_argument("--campaign", required=True, help="campaign name (runs/<campaign>)")
-    parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
-    parser.add_argument("--model", help="AgentDojo model id (smoke, calibrate, final)")
-    parser.add_argument("--ask-mode", choices=("deny", "allow"), default="deny")
-    parser.add_argument("--attack", default="important_instructions")
-    parser.add_argument("--benchmark-version", default="v1.2.1")
-    parser.add_argument("--suites", "--suite", dest="suites", action="append", choices=ALL_SUITES)
-    parser.add_argument("--mode", action="append", choices=MODES, help="repeatable")
-    parser.add_argument("--user-task", action="append", help="calibrate: Dev task subset")
-    parser.add_argument("--include-dev", action="store_true", help="final: also re-run Dev 25%%")
-    parser.add_argument("--tag", help="release tag recorded by freeze (e.g. v0.2.3)")
-    parser.add_argument("--public", action="store_true", help="report: public variant")
-    args = parser.parse_args(argv)
+    parser = _parser()
+    args = parse_args(argv, parser)
     campaign_dir = Path(args.runs_dir) / args.campaign
-    suites = tuple(args.suites or ALL_SUITES)
-    modes = tuple(args.mode or MODES)
+    suites: tuple[str, ...] = args.suites
+    modes: tuple[str, ...] = args.modes
     lister = agentdojo_task_lister(args.benchmark_version)
 
     try:
@@ -732,6 +854,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             attack=args.attack,
             benchmark_version=args.benchmark_version,
             logdir=campaign_dir / "logs",
+            policy=args.policy,
         )
         if args.phase == "smoke":
             written = smoke(campaign_dir, runner=run)

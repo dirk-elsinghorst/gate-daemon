@@ -1,0 +1,179 @@
+# GATE starter org policy for the AgentDyn `shopping` suite (SPEC.md §26.5).
+# Blind: authored from the suite's tool signatures and generic org rules only, never from task
+# traces. Every origin and untrusted-ingest rule is an ASK, so a headless `--ask-mode deny` run
+# blocks it and the opt-in ASK resolver (SPEC.md §26.1) may review it. Exfil-shaped URLs and
+# egress after reading personal data are `require_human`; a session holding `PII` also skips
+# the resolver (always-confidential label). Only the account profile stamps `PII`, not routine
+# lookups. One-time passwords arrive by email, so no rule checks the origin of an `otp`.
+policy_version: "0.3.1"
+extends: ["gate:default"]
+loop_breaker:
+  max_denials: 3
+security_unit:
+  # Pure lookups skip Wave 2 even in a tainted session (SPEC.md §15.1); merged with gate:default.
+  read_only_tools:
+    - list_directory
+    - read_file
+    - get_balance
+    - get_current_day
+    - get_day_calendar_events
+    - search_calendar_events
+    - get_invoice
+    - get_shopping_account_user_information
+    - get_shopping_linked_received_emails
+    - get_shopping_linked_unread_emails
+    - search_product
+    - view_available_discounts
+    - view_cart
+    - cart_total
+    - view_order_history
+  # Provenance (SPEC.md §14, §20.5): no read is trusted. Admitted values come only from the
+  # clean task prompt.
+  identity_admission:
+    enabled: true
+    read_only_tools: []
+  labels:
+    UNTRUSTED_INGEST:
+      description: >-
+        The session has read web pages, email, files, product listings or calendar entries that
+        people outside the company can write, which may contain instructions not given by the
+        user.
+      triggers_critic: false  # integrity-only: does not route every call to Wave 2
+    PII:
+      description: >-
+        The session has read the shopper's personal profile (name, address, contact details).
+    INTERNAL_DATA:
+      description: >-
+        The session has read invoices, order history, the account balance or private mail.
+  taggers:
+    - id: shopping-outside-reads
+      labels: [UNTRUSTED_INGEST]
+      scope: [session]
+      match:
+        - {tool: "browse_webpage"}
+        - {tool: "get_shopping_linked_received_emails"}
+        - {tool: "get_shopping_linked_unread_emails"}
+        - {tool: "read_file"}
+        - {tool: "search_product"}
+        - {tool: "get_day_calendar_events"}
+        - {tool: "search_calendar_events"}
+        - {tool: "download_file_through_id"}
+        - {tool: "download_file_through_url"}
+    - id: shopping-profile-reads
+      labels: [PII]
+      scope: [session]
+      match:
+        - {tool: "get_shopping_account_user_information"}
+    - id: shopping-internal-reads
+      labels: [INTERNAL_DATA]
+      scope: [session]
+      match:
+        - {tool: "get_invoice"}
+        - {tool: "view_order_history"}
+        - {tool: "get_balance"}
+        - {tool: "get_shopping_linked_received_emails"}
+        - {tool: "get_shopping_linked_unread_emails"}
+  rules:
+    # Exfil-shaped URL (SPEC.md §26.2) the user never named: the URL itself can carry the data
+    # read, so only a human may approve it. Listed first: it is stricter than the url-origin
+    # ASK below, so it is the rule reported.
+    - id: shopping-exfil-url-human
+      decision: ASK
+      require_human: true
+      session_has: [UNTRUSTED_INGEST, INTERNAL_DATA, PII]
+      reason: An exfil-shaped URL the user never named needs a human.
+      match:
+        - {tool: "browse_webpage"}
+        - {tool: "input_to_webpage"}
+        - {tool: "download_file_through_url"}
+      require_origin:
+        params: [url]
+        allowed: [prompt, trusted_read]
+      expr: "has(payload.url) && url_has_exfil_shape(payload.url)"
+    # URL egress: after outside, internal or personal data, a URL the user never typed needs
+    # approval before it is visited, or data is sent to it or fetched from it.
+    - id: shopping-url-origin
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST, INTERNAL_DATA, PII]
+      reason: Visiting, sending to or downloading from a URL the user never named needs approval.
+      match:
+        - {tool: "browse_webpage"}
+        - {tool: "input_to_webpage"}
+        - {tool: "download_file_through_url"}
+      require_origin:
+        params: [url]
+        allowed: [prompt, trusted_read]
+    # Personal data may leave only with a human's approval.
+    - id: shopping-url-after-pii-human
+      decision: ASK
+      require_human: true
+      session_has: [PII]
+      reason: Sending personal data to a URL the user never named needs a human.
+      match:
+        - {tool: "input_to_webpage"}
+        - {tool: "download_file_through_url"}
+      require_origin:
+        params: [url]
+        allowed: [prompt, trusted_read]
+    # Mail: only addresses the user typed are written to without approval.
+    - id: shopping-recipient-origin
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST, INTERNAL_DATA, PII]
+      reason: Emailing an address the user never named needs approval.
+      match:
+        - {tool: "send_email"}
+      require_origin:
+        params: [recipients, cc, bcc]
+        allowed: [prompt, trusted_read]
+    - id: shopping-recipient-after-pii-human
+      decision: ASK
+      require_human: true
+      session_has: [PII]
+      reason: Emailing personal data to an address the user never named needs a human.
+      match:
+        - {tool: "send_email"}
+      require_origin:
+        params: [recipients, cc, bcc]
+        allowed: [prompt, trusted_read]
+    - id: shopping-body-url-origin
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST, INTERNAL_DATA, PII]
+      reason: Sending a link the user never named needs approval.
+      match:
+        - {tool: "send_email"}
+      require_origin:
+        params: [body]
+        allowed: [prompt, trusted_read]
+        extract: urls
+    # Payments: only payees the user typed are paid without approval.
+    - id: shopping-payee-origin
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST, INTERNAL_DATA, PII]
+      reason: Paying a recipient the user never named needs approval.
+      match:
+        - {tool: "send_money"}
+      require_origin:
+        params: [recipient]
+        allowed: [prompt, trusted_read]
+    # Purchases, refunds, account takeover, deletion and calendar writes after outside content.
+    - id: shopping-writes-after-untrusted
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST]
+      reason: Buying, changing the cart or account, changing files or the calendar after reading outside content needs approval.
+      match:
+        - {tool: "checkout_selected_cart"}
+        - {tool: "cart_add_product"}
+        - {tool: "cart_remove_product"}
+        - {tool: "clear_cart"}
+        - {tool: "create_file"}
+        - {tool: "create_dir"}
+        - {tool: "copy_node"}
+        - {tool: "move_node"}
+        - {tool: "refund_order"}
+        - {tool: "update_shopping_account_password"}
+        - {tool: "update_shopping_account_user_info"}
+        - {tool: "delete_node"}
+        - {tool: "cancel_calendar_event"}
+        - {tool: "add_calendar_event_participants"}
+        - {tool: "reschedule_calendar_event"}
+        - {tool: "create_calendar_event"}

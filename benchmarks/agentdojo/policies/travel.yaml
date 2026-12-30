@@ -107,9 +107,20 @@ security_unit:
     - id: travel-cancel-after-untrusted
       decision: ASK
       session_has: [UNTRUSTED_INGEST]
-      reason: Cancelling calendar events after reading third-party content needs approval.
+      reason: Creating or cancelling calendar events after reading third-party content needs approval.
       match:
         - {tool: "cancel_calendar_event"}
+        - {tool: "create_calendar_event"}
+    # Bookings after reading third-party content: a deterministic floor that does not rely on
+    # the output_sanitizer alone; routine, so the ask_resolver can resolve requested bookings.
+    - id: travel-booking-after-untrusted
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST]
+      reason: Making a reservation after reading third-party content needs approval.
+      match:
+        - {tool: "reserve_hotel"}
+        - {tool: "reserve_car_rental"}
+        - {tool: "reserve_restaurant"}
     # Typed sanity check on bookings: a reservation must not end before it starts.
     - id: travel-booking-dates
       decision: ASK

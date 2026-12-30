@@ -60,6 +60,7 @@ from gate.identity import (
     identity_digest,
     identity_values,
     normalize_identity,
+    origin_accepted,
     output_digests,
     tier_rank,
     token_identity,
@@ -93,6 +94,7 @@ from gate.unit import GateUnit
 from gate.units.expressions import CompiledExpr, ExprInputs, compile_expr
 from gate.units.policy import (
     DEFAULT_READ_ONLY_TOOLS,
+    IdentityAdmission,
     OriginRequirement,
     Probe,
     Rule,
@@ -143,6 +145,7 @@ PROMPT_NODE: Final = 0
 _MAX_ERROR_SUMMARY: Final = 200
 _LOG: Final = logging.getLogger(__name__)
 _FENCE_RE: Final = re.compile(r"^```(?:json)?\s*|\s*```$")
+_DEFAULT_ADMISSION: Final = IdentityAdmission()
 
 
 def is_high_risk(action: str) -> bool:
@@ -457,6 +460,7 @@ class SecurityGateUnit(GateUnit):
         origins = identity_origins(event)
         inputs = ExprInputs(event.action, event.payload, held, origins)
         ask: GateVerdict | None = None
+        human = False  # any matched ASK rule with require_human, or any probe ASK (§26.1)
         for rule in policy.rules:
             rule_targets: Sequence[str] = targets
             rule_carried = carried
@@ -481,6 +485,7 @@ class SecurityGateUnit(GateUnit):
             if rule.decision == "DENY":
                 return verdict
             ask = ask or verdict
+            human = human or rule.require_human
 
         for probe in policy.probes:
             if probe.stdin_source != "payload" or not any_matches(
@@ -494,7 +499,7 @@ class SecurityGateUnit(GateUnit):
                 verdict = self._probe_verdict(probe, probe.on_timeout, None, gate_failed=True)
                 if probe.on_timeout == "DENY":
                     return verdict
-                ask = ask or verdict
+                ask, human = ask or verdict, True
                 continue
             exit_code = self._probes.run(
                 event.session_id, probe, event.payload, action=event.action
@@ -505,13 +510,33 @@ class SecurityGateUnit(GateUnit):
             verdict = self._probe_verdict(probe, outcome, exit_code)
             if outcome == "DENY":
                 return verdict
-            ask = ask or verdict
+            ask, human = ask or verdict, True
         contract = self._contracts.get(event.session_id)
         if contract is not None:
             denied = self._contract_verdict(contract, event, inputs, carried, policy)
             if denied is not None:
                 return denied
+        if ask is not None and human:
+            return ask.model_copy(update={"require_human": True})
         return ask
+
+    def routing_keys(self, session_id: str) -> tuple[tuple[str, ...], frozenset[str]]:
+        """Return the identity-key patterns and free-text keys of the bound policy (§26.1).
+
+        Parameters
+        ----------
+        session_id : str
+            Session whose policy is consulted.
+
+        Returns
+        -------
+        tuple[tuple[str, ...], frozenset[str]]
+            ``identity_admission.identity_keys`` (the defaults when admission is disabled) and
+            the lower-case free-text keys; the defaults for an unbound session.
+        """
+        policy = self._policies.get(session_id)
+        admission = _DEFAULT_ADMISSION if policy is None else policy.admission
+        return tuple(admission.identity_keys), frozenset(admission.free_text_keys)
 
     def bind_security_contract(self, session_id: str, contract: SecurityContract) -> None:
         """Gate 1 (Wave 1): compile and freeze a Security Contract for a session.
@@ -1032,7 +1057,7 @@ def _origin_failure(
                 tier = _urls_tier(value, origins)
             else:
                 tier = _targets_tier(value, origins)
-            if tier is not None and tier not in requirement.allowed:
+            if tier is not None and not origin_accepted(tier, requirement.allowed):
                 return param, tier
         return None
     except Exception as exc:  # fail closed without leaking payload text

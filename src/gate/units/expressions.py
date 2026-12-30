@@ -1,7 +1,8 @@
 """CEL ``expr`` conditions for rules and dynamic taggers (``SPEC.md`` §10).
 
 Expressions are compiled once at ``bind()`` time and evaluated against exactly four
-read-only variables: ``action``, ``payload``, ``session_labels`` and ``target_labels``.
+read-only variables: ``action``, ``payload``, ``session_labels`` and ``target_labels``
+(plus the identity helpers and the pure ``url_has_exfil_shape``, ``SPEC.md`` §26.2).
 The payload is copied into strict JSON types first (``bool`` stays ``bool``, strings stay
 strings, nothing is coerced), so no host object or callable ever reaches the engine.
 
@@ -20,6 +21,7 @@ from typing import Any, Final
 import cel
 
 from gate.identity import origin_functions
+from gate.urls import url_has_exfil_shape
 
 __all__ = [
     "ADMITTED_FUNCTION",
@@ -29,12 +31,15 @@ __all__ = [
     "ExprInputs",
     "ExprResult",
     "NON_BOOL_RESULT",
+    "URL_SHAPE_FUNCTION",
     "compile_expr",
 ]
 
 NON_BOOL_RESULT: Final = "non-bool result"
 ADMITTED_FUNCTION: Final = "admitted"
 ORIGIN_FUNCTION: Final = "arg_origin"
+#: Pure URL exfil-shape helper (``SPEC.md`` §26.2); needs no ``identity_admission``.
+URL_SHAPE_FUNCTION: Final = "url_has_exfil_shape"
 #: CEL helpers that need ``identity_admission`` (``SPEC.md`` §14.5, §14.9).
 IDENTITY_FUNCTIONS: Final = (ADMITTED_FUNCTION, ORIGIN_FUNCTION)
 _MAX_DEPTH: Final = 64
@@ -93,6 +98,7 @@ class ExprInputs:
         self.functions: dict[str, Callable[[Any], Any]] = origin_functions(
             {} if origins is None else origins  # no truthiness: a lazy map's len() is O(index)
         )
+        self.functions[URL_SHAPE_FUNCTION] = url_has_exfil_shape
 
     def variables(self, target_labels: Collection[str]) -> dict[str, Any]:
         """Return the four CEL variables for one item.

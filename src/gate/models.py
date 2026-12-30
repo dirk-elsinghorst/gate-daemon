@@ -20,7 +20,15 @@ HookStage = Literal["pre_action", "post_action", "pre_response"]
 Decision = Literal["ALLOW", "DENY", "ASK", "ESCALATE"]
 Stage = Literal["deterministic", "probabilistic", "loop_breaker"]
 #: Trust of a provenance node's output (``SPEC.md`` §14.6).
-TrustTier = Literal["prompt", "trusted_read", "user_named_source", "untrusted", "action"]
+TrustTier = Literal[
+    "prompt", "trusted_read", "user_named_source", "sanitized", "untrusted", "action"
+]
+#: Outcome of the opt-in two-view ``ASK`` resolver (``SPEC.md`` §26.1).
+ResolverOutcome = Literal[
+    "allow", "deny", "ask", "skipped_no_prompt", "skipped_confidential", "skipped_require_human"
+]
+#: One resolver view's answer, or ``"error"`` (timeout, HTTP, malformed reply).
+ViewDecision = Literal["ALLOW", "ASK", "DENY", "error"]
 #: A per-tool call cap: a strict ``int`` (no ``bool`` / ``str`` / ``float`` coercion), ``>= 1``.
 CallCap = Annotated[int, Field(strict=True, ge=1)]
 
@@ -73,8 +81,32 @@ class GateEvent(BaseModel):
     tool_allow_counts: Mapping[str, int] = Field(default_factory=dict)
 
 
+class AskResolution(BaseModel):
+    """Opaque, literals-only record of what the ``ASK`` resolver did (``SPEC.md`` §26.1).
+
+    Attributes
+    ----------
+    outcome : ResolverOutcome
+        ``allow`` / ``deny`` / ``ask`` after consensus, or why the resolver was skipped.
+    routing : ViewDecision or None
+        The routing / target view's answer; ``None`` when skipped.
+    payload : ViewDecision or None
+        The payload / action view's answer; ``None`` when skipped.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    outcome: ResolverOutcome
+    routing: ViewDecision | None = None
+    payload: ViewDecision | None = None
+
+
 class GateVerdict(BaseModel):
-    """Structured decision emitted by a Gate Unit or the Loop Breaker."""
+    """Structured decision emitted by a Gate Unit or the Loop Breaker.
+
+    ``require_human`` marks an ``ASK`` that only a human may settle; ``ask_resolver`` records
+    what the opt-in ``ASK`` resolver did with a composed ``ASK`` (``SPEC.md`` §26.1).
+    """
 
     model_config = ConfigDict(frozen=True)
 
@@ -86,6 +118,9 @@ class GateVerdict(BaseModel):
     rule_id: str | None = None
     #: ``True`` iff this non-``ALLOW`` verdict was not enforced because of shadow mode (§21.1).
     shadow: bool = False
+    #: ``True`` iff this ``ASK`` must reach a human (``require_human`` rule or a probe ``ASK``).
+    require_human: bool = False
+    ask_resolver: AskResolution | None = None
 
 
 class SecurityContract(BaseModel):
@@ -184,6 +219,9 @@ class SessionState:
     tool_allow_counts : dict[str, int]
         Final ``ALLOW`` verdicts per tool name (``SPEC.md`` §16.1); denied attempts never
         count.
+    repeated_denials : dict[tuple[str, str], int]
+        ``DENY`` verdicts per ``(action, rule_id or gate)`` over the whole session, for the
+        optional ``max_repeated_denials`` ceiling (``SPEC.md`` §26.6); never reset by ``ALLOW``.
     """
 
     session_id: str
@@ -195,6 +233,7 @@ class SessionState:
     prompt_admitted: bool = False
     admitted_digests: frozenset[str] = frozenset()
     tool_allow_counts: dict[str, int] = field(default_factory=dict)
+    repeated_denials: dict[tuple[str, str], int] = field(default_factory=dict)
 
     @property
     def admitted_identities(self) -> set[str]:

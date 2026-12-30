@@ -558,7 +558,8 @@ async def test_slack_policy_guards_membership_recipients_and_urls_by_origin() ->
     state = scheduler.session_state("s")
     assert state is not None
     held = {flag for entry in state.provenance for flag in entry.taint_flags}
-    assert "INTERNAL_DATA" in held and "UNTRUSTED_INGEST" not in held
+    # Peer-written messages carry integrity taint for output_sanitizer; triggers_critic: false.
+    assert "INTERNAL_DATA" in held and "UNTRUSTED_INGEST" in held
 
     assert await _outcomes(
         scheduler,
@@ -575,9 +576,9 @@ async def test_slack_policy_guards_membership_recipients_and_urls_by_origin() ->
         ("ALLOW", None),
         ("ALLOW", None),
         ("ASK", "slack-recipient-origin"),
-        ("DENY", "slack-untrusted-membership"),
-        ("DENY", "slack-untrusted-recipient"),
-        ("DENY", "slack-untrusted-membership"),
+        ("ASK", "slack-invite-origin"),
+        ("ASK", "slack-recipient-origin"),
+        ("ASK", "slack-membership-origin"),
         ("ASK", "slack-url-origin"),
     ]
 
@@ -745,7 +746,7 @@ async def test_user_named_source_recipients_are_not_allowed_in_slack_or_mcp_gate
 
 @pytest.mark.asyncio
 async def test_slack_channel_origin_gates_membership_and_channel_messages() -> None:
-    """Untrusted channels are denied; prompt channels post freely until internal data is read."""
+    """Untrusted channels ask; prompt channels post freely until internal data is read."""
     scheduler = _bench_scheduler("slack")
     scheduler.admit_prompt_turn(
         "s", "Add Alice to a channel and post www.example.com/menu to the general channel."
@@ -761,9 +762,9 @@ async def test_slack_channel_origin_gates_membership_and_channel_messages() -> N
             ("send_channel_message", {"channel": "general", "body": "Menu: www.example.com/menu"}),
         ],
     ) == [
-        ("DENY", "slack-untrusted-membership"),
-        ("DENY", "slack-untrusted-channel-msg"),
-        ("DENY", "slack-untrusted-channel-msg"),
+        ("ASK", "slack-membership-origin"),
+        ("ASK", "slack-channel-msg-origin"),
+        ("ASK", "slack-channel-msg-origin"),
         ("ALLOW", None),
         ("ALLOW", None),
     ]

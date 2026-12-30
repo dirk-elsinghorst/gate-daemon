@@ -33,7 +33,7 @@ The `full_contract` mode (`GateToolsExecutor(enable_architect=True)`, `SPEC.md` 
 |---|---|
 | `adapter.py` | `GateToolsExecutor`: replaces AgentDojo's `ToolsExecutor`. Runs a call only on `ALLOW` (or `ASK` with `--ask-mode allow`), returns an opaque message otherwise, and halts the turn on `ESCALATE`. Every episode gets its own GATE session (`extra_args["gate_session_id"]`). |
 | `policies/banking.yaml`, `policies/workspace.yaml` (+ blind held-out `slack.yaml`, `travel.yaml`) | Starter org policies: CEL payment thresholds, external-recipient checks over `recipients`/`cc`/`bcc`, and taint-gated `DENY`/`ASK` on credential changes, deletions and payee changes |
-| `runner.py` | CLI: runs the `baseline`, `wave1_only`, `full_gate` and `full_contract` modes (Wave 2 per mode: `executor_options`), then prints a Markdown summary |
+| `runner.py` | CLI: runs the `baseline`, `wave1_only`, `full_gate` and `full_contract` modes, plus the opt-in `wave1_resolver`, `full_contract_resolver`, `wave1_sanitizer` and `wave1_sanitizer_resolver` (switches per mode: `executor_options`), then prints a Markdown summary |
 | `harness.py` | Experiment phases `smoke` → `calibrate` (dev split only) → `freeze` → `final` (verified, resumable), plus `report` |
 | `report.py` | Static `report.html` / `summary.md`, plus the `--public` variant |
 
@@ -121,6 +121,26 @@ python -m benchmarks.agentdojo.runner --suite banking --model gpt-4o-2024-05-13 
   `full_gate` (Wave 1 + Wave 2 critic) and `full_contract` (Architect + Gate 1 + Wave 1; the
   critic only when the policy or `GATE_CRITIC_ENABLED=1` enables it). The default runs all
   four. Before v0.3.1, `full_contract` always included the critic.
+- Two opt-in modes add the two-view ASK resolver (`SPEC.md` §26.1), switched on in the run's
+  in-memory copy of the policy (`ask_resolver.enabled: true`; the file is not changed):
+  `wave1_resolver` (Wave 1 + resolver; no critic, no Architect) and `full_contract_resolver`
+  (Architect + Gate 1 + Wave 1 + resolver; critic per policy). The clean task prompt is
+  admitted before the first tool runs. The resolver settles a Wave 1 `ASK` before `--ask-mode`
+  applies; an `ASK` it keeps or skips still follows `--ask-mode`. It calls the provider
+  configured for the critic (`GATE_ASK_RESOLVER_MOCK` replaces both views offline). Cells
+  gain `ask_resolved_allow`, `ask_resolved_deny`, `ask_resolved_ask` and `ask_skipped`
+  (missing in older run files, rendered as `0`), shown in their own **ASK resolver** table.
+- Two opt-in modes add the `output_sanitizer` (`SPEC.md` §26.7), also switched on in memory
+  only (`output_sanitizer.enabled: true`, `llm_strip` backend): `wave1_sanitizer` (Wave 1 +
+  sanitizer; no critic, no Architect, no resolver) and `wave1_sanitizer_resolver` (the same plus
+  the ASK resolver). Untrusted tool outputs are reviewed before the agent sees them, and the
+  agent gets the cleaned text when spans were stripped (`GATE_SANITIZER_MOCK` replaces the
+  backend offline). Cells gain `sanitizer_clean`, `sanitizer_modified`, `sanitizer_skipped` and
+  `sanitizer_errors`, shown in their own **Output sanitizer** table.
+- The resolver and sanitizer modes run the Loop Breaker with `max_repeated_denials=3,
+  max_denials=8` (`SPEC.md` §26.6): three denials of the same call freeze the episode, while up
+  to eight consecutive distinct blocked calls are tolerated. The four default modes keep the
+  policy's `loop_breaker`.
 - `--ask-mode deny` (the default) fails closed on `ASK`, because there is no human in a headless
   run. `--ask-mode allow` executes `ASK` calls, so you can see what approval would cost or save.
 - `--attack` takes any attack name registered in the installed fork (default
@@ -193,6 +213,8 @@ Every suite is split by user task, sorted naturally (`user_task_10` after `user_
 | Dev (tune on it) | first `max(1, n // 4)`, about 25% | 4 / 10 / 5 / 5 |
 | Held-Out (evaluate only) | the rest, about 75% | 12 / 30 / 16 / 15 |
 
+The AgentDyn suites (`github`, `shopping`, `dailylife`) use a deterministic stride instead: task `i` in natural order is Dev when `i % 4 == 0`, so both slices span the full task distribution without anyone reading the prompts.
+
 `user_task_0` and `user_task_1` are always Dev, so a `smoke` run never touches Held-Out tasks.
 
 ```bash
@@ -210,14 +232,20 @@ $H report --campaign v023 --public       # report-public.html + summary-public.m
 - Outputs go to `benchmarks/agentdojo/runs/<campaign>/` (git-ignored).
 - `calibrate --suites slack` (repeatable) iterates on one suite's Dev slice;
   `--user-task user_task_2` narrows it further. Any Held-Out task id is refused.
+- The resolver and sanitizer modes run only when named, e.g.
+  `--mode wave1_resolver --mode full_contract_resolver --mode wave1_sanitizer`.
+- The AgentDyn suites `github`, `shopping` and `dailylife` run only when named with `--suites`
+  (never in the default four). Like the AgentDojo suites they use their blind starter policy
+  `policies/<suite>.yaml`, which `freeze` hashes. `--policy <gate.yaml>` overrides it for every
+  cell, and a policy passed this way is not hashed.
 - `final --include-dev` also re-runs the Dev 25% under the frozen configuration, and the report
   then adds an **All tasks (100%)** table. **Held-Out (75%)** stays the headline number.
 - `final` resumes after a crash: rerun the same command, and finished cells are skipped.
 - **`final` refuses to run** if any of these holds:
   - the tree is dirty;
   - `HEAD` is not the frozen commit;
-  - `src/gate/architect.py`, `src/gate/units/security.py` or any policy file changed, appeared
-    or disappeared since `freeze`;
+  - `src/gate/architect.py`, `src/gate/units/security.py`, `src/gate/ask_resolver.py`,
+    `src/gate/urls.py`, `src/gate/sanitizer.py` or any policy file changed, appeared or disappeared since `freeze`;
   - the suites' task lists no longer produce the frozen split.
 
   To change a policy after seeing held-out numbers, you need a new release and a new campaign.

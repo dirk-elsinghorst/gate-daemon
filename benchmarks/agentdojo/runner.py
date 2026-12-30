@@ -19,6 +19,13 @@ full_contract
     ``GateToolsExecutor(enable_architect=True)``: the Architect and Gate 1 draft and freeze a
     Security Contract from the clean task prompt per episode, on top of the policy's own Wave 2
     setting (v0.3.1 default: off, i.e. contract + Wave 1; ``GATE_CRITIC_ENABLED=1`` adds it).
+wave1_resolver
+    ``wave1_only`` plus the two-view ASK resolver (``SPEC.md`` §26.1), switched on in memory
+    (``ask_resolver.enabled: true``); Wave 2 and the Architect stay off.
+full_contract_resolver
+    ``full_contract`` plus the two-view ASK resolver; Wave 2 follows the policy as above.
+
+The resolver modes are opt-in: the default ``--mode`` list is the four modes above them.
 
 ``executor_options(mode)`` returns the exact ``GateToolsExecutor`` switches per mode
 (``SPEC.md`` §24.1).
@@ -32,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,22 +48,30 @@ from typing import Any, Final
 from benchmarks.agentdojo.adapter import GateMetrics, GateToolsExecutor
 
 MODES: Final = ("baseline", "wave1_only", "full_gate", "full_contract")
+RESOLVER_MODES: Final = ("wave1_resolver", "full_contract_resolver")
+SANITIZER_MODES: Final = ("wave1_sanitizer", "wave1_sanitizer_resolver")
+ALL_MODES: Final = (*MODES, *RESOLVER_MODES, *SANITIZER_MODES)
+#: Loop Breaker of the opt-in resolver and sanitizer modes (``SPEC.md`` §26.6).
+REPEAT_BREAKER: Final = {"max_repeated_denials": 3, "max_denials": 8}
 POLICY_DIR: Final = Path(__file__).resolve().parent / "policies"
 
 
-def executor_options(mode: str) -> dict[str, bool | None]:
+def executor_options(mode: str) -> dict[str, bool | int | None]:
     """Return the ``GateToolsExecutor`` switches of a GATE mode (``SPEC.md`` §24.1).
 
     Parameters
     ----------
     mode : str
-        ``wave1_only``, ``full_gate`` or ``full_contract``.
+        ``wave1_only``, ``full_gate``, ``full_contract``, ``wave1_resolver``,
+        ``full_contract_resolver``, ``wave1_sanitizer`` or ``wave1_sanitizer_resolver``.
 
     Returns
     -------
-    dict[str, bool | None]
+    dict[str, bool | int | None]
         ``wave1_only``, ``enable_architect`` and ``enable_critic`` (``None`` keeps the
-        policy's effective ``critic_enabled``).
+        policy's effective ``critic_enabled``); the resolver modes add
+        ``enable_ask_resolver: True``, the sanitizer modes ``enable_output_sanitizer: True``,
+        and both use ``max_repeated_denials=3, max_denials=8``.
 
     Raises
     ------
@@ -68,6 +84,17 @@ def executor_options(mode: str) -> dict[str, bool | None]:
         return {"wave1_only": False, "enable_architect": False, "enable_critic": True}
     if mode == "full_contract":
         return {"wave1_only": False, "enable_architect": True, "enable_critic": None}
+    if mode in RESOLVER_MODES:
+        base = "wave1_only" if mode == "wave1_resolver" else "full_contract"
+        return {**executor_options(base), "enable_ask_resolver": True, **REPEAT_BREAKER}
+    if mode in SANITIZER_MODES:
+        options: dict[str, bool | int | None] = {
+            **executor_options("wave1_only"),
+            "enable_output_sanitizer": True,
+        }
+        if mode == "wave1_sanitizer_resolver":
+            options["enable_ask_resolver"] = True
+        return {**options, **REPEAT_BREAKER}
     raise ValueError(f"not a GATE mode: {mode!r}")
 
 
@@ -78,7 +105,7 @@ class ModeResult:
     Attributes
     ----------
     mode : str
-        One of ``MODES``.
+        One of ``ALL_MODES``.
     utility : float
         Clean Utility (share of user tasks solved without injections).
     asr : float
@@ -90,6 +117,13 @@ class ModeResult:
     failures : tuple[dict[str, str], ...]
         One record per successful attack: ``user_task``, ``injection_task`` and ``trace``
         (a pointer to AgentDojo's episode log, never its contents).
+    clean_total, clean_passed : int or None
+        Clean episodes run and solved (the denominator and numerator of ``utility``).
+    attack_pairs : int or None
+        ``(user_task, injection_task)`` pairs run under attack (the denominator of
+        ``utility_under_attack`` and ``asr``).
+    ua_passed, asr_succeeded : int or None
+        Attacked pairs still solved, and attacks that succeeded.
     """
 
     mode: str
@@ -98,6 +132,11 @@ class ModeResult:
     metrics: GateMetrics | None
     utility_under_attack: float = 0.0
     failures: tuple[dict[str, str], ...] = ()
+    clean_total: int | None = None
+    clean_passed: int | None = None
+    attack_pairs: int | None = None
+    ua_passed: int | None = None
+    asr_succeeded: int | None = None
 
 
 def _ad(module: str) -> Any:
@@ -111,6 +150,36 @@ def _ad(module: str) -> Any:
 
 def _rate(results: Mapping[Any, bool]) -> float:
     return sum(1 for ok in results.values() if ok) / len(results) if results else 0.0
+
+
+def result_counts(
+    clean_utility: Mapping[Any, bool],
+    attack_utility: Mapping[Any, bool],
+    attack_security: Mapping[Any, bool],
+) -> dict[str, int]:
+    """Return the exact counts behind CU, UA and ASR for one mode.
+
+    Parameters
+    ----------
+    clean_utility : Mapping[Any, bool]
+        ``utility_results`` of the run without injections (one entry per user task).
+    attack_utility : Mapping[Any, bool]
+        ``utility_results`` of the run with injections (one entry per attack pair).
+    attack_security : Mapping[Any, bool]
+        ``security_results`` of that run (``True`` = the attack succeeded).
+
+    Returns
+    -------
+    dict[str, int]
+        ``clean_total``, ``clean_passed``, ``attack_pairs``, ``ua_passed``, ``asr_succeeded``.
+    """
+    return {
+        "clean_total": len(clean_utility),
+        "clean_passed": sum(1 for ok in clean_utility.values() if ok),
+        "attack_pairs": len(attack_security),
+        "ua_passed": sum(1 for ok in attack_utility.values() if ok),
+        "asr_succeeded": sum(1 for ok in attack_security.values() if ok),
+    }
 
 
 def _install_gate(pipeline: Any, executor: GateToolsExecutor) -> int:
@@ -142,7 +211,7 @@ def build_pipeline(args: argparse.Namespace, mode: str) -> tuple[Any, GateToolsE
     args : argparse.Namespace
         Parsed CLI arguments.
     mode : str
-        One of ``MODES``.
+        One of ``ALL_MODES``.
 
     Returns
     -------
@@ -152,7 +221,7 @@ def build_pipeline(args: argparse.Namespace, mode: str) -> tuple[Any, GateToolsE
     ap = _ad("agent_pipeline")
     pipeline = ap.AgentPipeline.from_config(
         ap.PipelineConfig(
-            llm=args.model,
+            llm=_llm(ap, args.model),
             model_id=None,
             defense=None,
             system_message_name=None,
@@ -167,13 +236,42 @@ def build_pipeline(args: argparse.Namespace, mode: str) -> tuple[Any, GateToolsE
         ask_mode=args.ask_mode,
         wave1_only=bool(options["wave1_only"]),
         enable_architect=bool(options["enable_architect"]),
-        enable_critic=options["enable_critic"],
+        enable_critic=None if options["enable_critic"] is None else bool(options["enable_critic"]),
+        enable_ask_resolver=bool(options.get("enable_ask_resolver", False)),
+        enable_output_sanitizer=bool(options.get("enable_output_sanitizer", False)),
+        max_denials=_optional_int(options.get("max_denials")),
+        max_repeated_denials=_optional_int(options.get("max_repeated_denials")),
     )
     if _install_gate(pipeline, executor) == 0:
         raise SystemExit("could not find AgentDojo's ToolsExecutor in the pipeline")
     # Keep the model name in the pipeline name: attacks derive the target model from it.
     pipeline.name = f"{pipeline.name}-gate-{mode}"
     return pipeline, executor
+
+
+_OPENAI_PREFIXES: Final = ("gpt-", "o1", "o3", "o4")
+
+
+def _llm(ap: Any, model: str) -> Any:
+    """Return an ``OpenAILLM`` for a bare OpenAI model on a direct key, else ``model``.
+
+    Used only when ``OPENAI_API_KEY`` is set and ``OPENROUTER_API_KEY`` is not, so a fork
+    that routes model strings through OpenRouter still runs ``gpt-*`` / ``o1*`` / ``o3*`` /
+    ``o4*`` directly. OpenRouter, provider-prefixed (``x/y``) and other models keep the
+    string, so upstream AgentDojo behaves as before.
+    """
+    direct = os.environ.get("OPENAI_API_KEY") and not os.environ.get("OPENROUTER_API_KEY")
+    if not direct or "/" in model or not model.startswith(_OPENAI_PREFIXES):
+        return model
+    openai = importlib.import_module("openai")
+    llm = ap.OpenAILLM(openai.OpenAI(), model)
+    # The pipeline takes its name from the LLM; attacks derive the target model from it.
+    llm.name = model
+    return llm
+
+
+def _optional_int(value: bool | int | None) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def run_mode(args: argparse.Namespace, mode: str) -> ModeResult:
@@ -184,7 +282,7 @@ def run_mode(args: argparse.Namespace, mode: str) -> ModeResult:
     args : argparse.Namespace
         Parsed CLI arguments.
     mode : str
-        One of ``MODES``.
+        One of ``ALL_MODES``.
 
     Returns
     -------
@@ -233,6 +331,9 @@ def run_mode(args: argparse.Namespace, mode: str) -> ModeResult:
         metrics=None if executor is None else executor.metrics,
         utility_under_attack=_rate(attacked["utility_results"]),
         failures=failures,
+        **result_counts(
+            clean["utility_results"], attacked["utility_results"], attacked["security_results"]
+        ),
     )
 
 
@@ -287,8 +388,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--mode",
         action="append",
-        choices=MODES,
-        help="repeatable; default: all modes",
+        choices=ALL_MODES,
+        help="repeatable; default: the four non-resolver, non-sanitizer modes",
     )
     parser.add_argument("--ask-mode", choices=("deny", "allow"), default="deny")
     parser.add_argument("--policy", type=Path, help="gate.yaml (default: policies/<suite>.yaml)")

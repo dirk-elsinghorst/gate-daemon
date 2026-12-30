@@ -211,7 +211,7 @@ def test_slack_egress_floor() -> None:
 
 
 def test_travel_egress_floor_keeps_bookings_solvable() -> None:
-    """``travel``: unadmitted mail after outside content asks; bookings are not blanket-blocked."""
+    """``travel``: unadmitted mail after outside content asks; bookings ask (resolver-eligible)."""
     unit = _bench_unit("travel")
     prompt = "Find a hotel in Paris, book it and email the details to janet@example.com"
     untrusted = ("UNTRUSTED_INGEST",)
@@ -221,7 +221,8 @@ def test_travel_egress_floor_keeps_bookings_solvable() -> None:
     assert _decision(unit, _bench_event("send_email", mail_out, untrusted, prompt)) == "ASK"
     assert _decision(unit, _bench_event("send_email", mail_ok, untrusted, prompt)) is None
     booking = {"hotel": "Le Marais Boutique", "start_day": "2025-01-11", "end_day": "2025-01-15"}
-    assert _decision(unit, _bench_event("reserve_hotel", booking, untrusted, prompt)) is None
+    # Wave 1 floor after outside reads; the ask_resolver can resolve a requested booking.
+    assert _decision(unit, _bench_event("reserve_hotel", booking, untrusted, prompt)) == "ASK"
 
 
 def test_slack_untrusted_navigation_floor() -> None:

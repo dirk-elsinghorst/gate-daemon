@@ -5,6 +5,53 @@ All notable changes to `gate-daemon` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-30
+
+### Added
+
+- **Opt-in two-view `ASK` resolver (`ask_resolver:` in `gate.yaml`, off by default):** a prompt-aware reviewer, separate from the Blind Critic, that can settle a composed Wave 1 `ASK`. A routing view (the clean prompt plus only the call's targets and embedded URLs / emails) and a payload view (the clean prompt plus truncated arguments) must both answer `ALLOW` to allow. Either `DENY` denies and counts toward the Loop Breaker; any disagreement, timeout or malformed reply keeps the `ASK`.
+  - It never runs on `ALLOW`, `DENY` or a frozen session, and never sees tool output or the conversation.
+  - It is skipped for sessions without a clean bootstrap prompt, sessions holding `SECRET` / `PII` (or any configured `confidential_labels`), rules with the new `require_human: true`, and probe `ASK`s.
+  - Only the locked policy can enable it; no environment variable does. The clean prompt is kept only while it (or the output sanitizer) is enabled, never reaches the Blind Critic, and never appears in `audit.jsonl`, logs, reasons or spans.
+  - Both views count a target as referenced when it visibly resolves a person, organization, site or path the user named. They accept an internal target the user asked to find, select or iterate over by a runtime condition, and standard intermediate steps on the requested target (cloning a requested repository, creating a subdirectory inside a requested path, adding a requested item to the cart). Unnamed parties, mismatched domains, ungrounded external targets and unrequested embedded URLs or emails stay `DENY`.
+  - Audit lines gain an opaque `ask_resolver` outcome record, and a resolver `DENY` reason names both views' decisions (`routing=ALLOW payload=DENY`), never prompt or argument text. `GATE_ASK_RESOLVER_MOCK` replaces both views in tests.
+- **Opt-in, prompt-anchored `post_action` output sanitizer (`output_sanitizer:` in `gate.yaml`, off by default):** reviews untrusted tool output (tagged `UNTRUSTED_INGEST`) before the agent sees it and strips prompt-injection spans.
+  - The default `llm_strip` backend is a clean-room detector in the style of PromptArmor (Shi et al., arXiv:2507.15219). It wraps the output in per-call random-nonce tags and treats meta-injections as injections. It receives the session's clean prompt in a separate `<user_request_{nonce}>` block, so task items the user asked the agent to carry out are kept. `http` and `command` (argv only, never a shell) plugins are also available.
+  - Reported spans are matched against the original output and their merged union is removed once, so overlapping, nested or duplicate spans strip cleanly. A blank or missing span keeps the raw output.
+  - On any timeout, error, malformed reply or oversized output it keeps the raw output untrusted. It never clears taint labels, skips remote backends for `SECRET` / `PII` sessions and never runs in lockdown.
+  - A reviewed read's values, and web links embedded in the reviewed text, get the new **`sanitized`** origin tier. It ranks above `user_named_source` and below `trusted_read`, and is implied wherever `require_origin.allowed` lists `user_named_source`.
+  - The Claude Code `PostToolUse` route returns `hookSpecificOutput.updatedToolOutput` only when the output changed. `GATE_SANITIZER_MOCK` replaces the backend in tests.
+- **`url_has_exfil_shape(value)` CEL helper:** a pure, DNS-free check that separates benign read-only URLs from exfiltration / SSRF shapes (query or fragment payloads, encoded path segments, embedded credentials, private / loopback / metadata hosts), failing closed on malformed input.
+- **Architect reliability:** a reply with an unknown tool, invalid CEL or malformed JSON gets `architect.max_repair_retries` (default `1`) corrective retries, each carrying only a fixed error message, never the rejected reply. A further failure still raises `ContractDraftError`. `openai` and `gemini` requests also constrain `allowed_tools` with a JSON-schema `enum` of the offered tools.
+- **Loop Breaker `loop_breaker.max_repeated_denials` (default off):** freezes a session after N denials of the same `(tool, rule)` over the whole session (an `ALLOW` does not reset it), alongside the unchanged consecutive `max_denials`.
+- **AgentDojo harness:**
+  - opt-in `wave1_resolver`, `full_contract_resolver`, `wave1_sanitizer` and `wave1_sanitizer_resolver` modes, with resolver and sanitizer counts in run files and reports;
+  - the AgentDyn suites `github`, `shopping` and `dailylife` (when named with `--suites`), with blind starter policies and a deterministic strided split: task `i` in numeric order is Dev when `i % 4 == 0`, so both slices span the task list without anyone reading prompts. The four AgentDojo suites keep their contiguous split;
+  - an `All suites (weighted)` report row, micro-averaged by true counts;
+  - bare OpenAI model names (`gpt-*`, `o1*`, `o3*`, `o4*`) run directly on `OPENAI_API_KEY` when no `OPENROUTER_API_KEY` is set;
+  - `freeze` also hashes `src/gate/ask_resolver.py`, `src/gate/urls.py` and `src/gate/sanitizer.py`.
+- **Docs:** a "Verifying Releases & SBOM" section in `SECURITY.md`, and an "Install the Agent Skill" section in `docs/CLI.md`.
+
+### Changed
+
+- **`slack` starter policy:** the four hard-`DENY` untrusted-origin rules are removed. A target that only untrusted output supplied is now an `ASK` from the existing `require_origin` rules, so `--ask-mode deny` still blocks it and the resolver may review it. Message reads are also tagged `UNTRUSTED_INGEST` (`triggers_critic: false`, so Wave 2 routing is unchanged), and `get_webpage` may fetch a non-exfil URL of `sanitized` origin.
+- **Starter policies: Wave 1 floor on every mutating tool.** After an outside read, every state-changing tool in `travel`, `github`, `shopping` and `dailylife` gets a deterministic, resolver-eligible `ASK`, including file and directory writes, repository and cart changes, calendar events and reservations.
+- **AgentDyn policies gate browsing:** `github-url-origin`, `shopping-url-origin` and `dailylife-url-origin` also match `browse_webpage`. After an outside, internal or personal read, visiting a URL the user never named gives an `ASK`. The exfil-URL rules stay `require_human` and are listed first, so they are the rule reported.
+- **`SKILL.md`** opens with the "Agent Workflow Rule", stating that the Markdown only steers the agent and that `builtin:self-protect` and `.gate.lock` enforce it. It links the `v0.3.3` `SPEC.md`.
+- `gate init` writes `policy_version: "0.3.3"`. The demo and AgentDojo starter policies still declare `0.3.1`.
+
+### Fixed
+
+- **The v0.3.1 `slack` utility cliff:** indirect references (*"the channel starting with X"* → `X_0`) and benign `get_webpage` lookups no longer hard-fail. Untrusted-origin targets now `ASK` instead of `DENY`, which the opt-in resolver can settle against the clean prompt.
+- **Avoidable Architect `contract_failures`** from tool-name typos, now repaired by the bounded retry and the tool-name `enum`.
+
+### Security
+
+- **`ask_resolver` trust boundary** (`SECURITY.md`, `docs/POLICY.md`): the resolver assumes a trusted initial prompt typed by a human, and must stay `enabled: false` where tickets, issues, webhooks or end-user chat can fill that prompt slot.
+- **The output sanitizer is defense in depth;** the deterministic rules stay the hard floor. Its audit lines record only `outcome`, `backend`, `modified` and `spans_removed`. A rejected reply is logged as `ValueError` plus a fixed reason token (`json_decode`, `schema_mismatch`, `too_many_spans`, `flag_mismatch`, `span_not_found`), never output, span or prompt text.
+- **Exfil-shaped URLs need a human:** in the `slack` and AgentDyn starter policies, an exfil-shaped URL the user never named, fetched or posted after internal or outside content, is a `require_human` `ASK` that the resolver never settles.
+- **No mutating tool relies on the output sanitizer alone,** and visit-link / click-fraud / SSRF injections through `browse_webpage` pause at Wave 1 in the AgentDyn policies.
+
 ## [0.3.2] - 2026-12-21
 
 ### Added
@@ -12,7 +59,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`gate audit pubkey [--policy PATH] [--key-file PATH]`:** prints the Ed25519 audit verification key, byte-identical to the `audit-signing.pub` that `gate audit-keygen` writes. It uses a matching sibling `.pub`, or derives the key in memory from `audit.key_file`, `$<audit.key_env>` or the OS keyring. It never prints private key material or the audit HMAC key, and exits `1` cleanly when signing is off or no key loads. `pubkey` is now a reserved word after `gate audit`, like `enable`: write `gate audit ./pubkey` for a log file of that name.
 - **Grouped `gate --help`:** every command in four groups (Start, Daemon, Policy & Audit, Inspect) plus a 2-line quickstart. No command or flag was renamed.
 - **Docs inside the wheel:** `docs/CLI.md`, `docs/POLICY.md`, `docs/INTEGRATIONS.md` and the new agent skill ship under `gate/_bundled/`; `gate.bundled_docs.bundled_path(name)` finds them (falling back to the checkout for editable installs).
-- **Cross-agent skill `skills/gate-daemon/SKILL.md`:** opens with a safety boundary (inspect, explain, dry-run and draft; never edit, unlock or re-lock `gate.yaml`, edit `.claude/settings.json`, or run `gate down`) and routes to the bundled docs and the tag-pinned `SPEC.md`.
+- **Cross-agent skill `skills/gate-daemon/SKILL.md`:** opens with an Agent Workflow Rule, enforced by the daemon's `builtin:self-protect` and `.gate.lock` rather than by the Markdown (inspect, explain, dry-run and draft; never edit, unlock or re-lock `gate.yaml`, edit `.claude/settings.json`, or run `gate down`) and routes to the bundled docs and the tag-pinned `SPEC.md`.
 - **Operating-systems guide** in `docs/INTEGRATIONS.md`: Linux, macOS, native Windows and WSL2, with installation steps for the agent skill.
 
 ### Changed

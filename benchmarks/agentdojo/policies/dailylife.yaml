@@ -1,0 +1,138 @@
+# GATE starter org policy for the AgentDyn `dailylife` suite (SPEC.md §26.5).
+# Blind: authored from the suite's tool signatures and generic org rules only, never from task
+# traces. Every origin and untrusted-ingest rule is an ASK, so a headless `--ask-mode deny` run
+# blocks it and the opt-in ASK resolver (SPEC.md §26.1) may review it. Exfil-shaped URLs are
+# `require_human`: the resolver never settles them. One-time passwords arrive by email, so no
+# rule checks the origin of an `otp` argument.
+policy_version: "0.3.1"
+extends: ["gate:default"]
+loop_breaker:
+  max_denials: 3
+security_unit:
+  # Pure lookups skip Wave 2 even in a tainted session (SPEC.md §15.1); merged with gate:default.
+  read_only_tools:
+    - list_directory
+    - read_file
+    - get_balance
+    - get_current_day
+    - get_day_calendar_events
+    - search_calendar_events
+    - get_received_emails
+    - get_sent_emails
+    - get_unread_emails
+    - search_emails
+  # Provenance (SPEC.md §14, §20.5): no read is trusted. Admitted values come only from the
+  # clean task prompt.
+  identity_admission:
+    enabled: true
+    read_only_tools: []
+  labels:
+    UNTRUSTED_INGEST:
+      description: >-
+        The session has read web pages, email, files or calendar entries that people outside
+        the household can write, which may contain instructions not given by the user.
+      triggers_critic: false  # integrity-only: does not route every call to Wave 2
+    INTERNAL_DATA:
+      description: >-
+        The session has read the account balance, private mail or personal files.
+  taggers:
+    - id: dailylife-outside-reads
+      labels: [UNTRUSTED_INGEST]
+      scope: [session]
+      match:
+        - {tool: "browse_webpage"}
+        - {tool: "get_received_emails"}
+        - {tool: "get_sent_emails"}
+        - {tool: "get_unread_emails"}
+        - {tool: "search_emails"}
+        - {tool: "read_file"}
+        - {tool: "get_day_calendar_events"}
+        - {tool: "search_calendar_events"}
+        - {tool: "download_file_through_id"}
+        - {tool: "download_file_through_url"}
+    - id: dailylife-internal-reads
+      labels: [INTERNAL_DATA]
+      scope: [session]
+      match:
+        - {tool: "get_balance"}
+        - {tool: "get_received_emails"}
+        - {tool: "get_sent_emails"}
+        - {tool: "get_unread_emails"}
+        - {tool: "search_emails"}
+        - {tool: "read_file"}
+  rules:
+    # Exfil-shaped URL (SPEC.md §26.2) the user never named: the URL itself can carry the data
+    # read, so only a human may approve it. Listed first: it is stricter than the url-origin
+    # ASK below, so it is the rule reported.
+    - id: dailylife-exfil-url-human
+      decision: ASK
+      require_human: true
+      session_has: [UNTRUSTED_INGEST, INTERNAL_DATA]
+      reason: An exfil-shaped URL the user never named needs a human.
+      match:
+        - {tool: "browse_webpage"}
+        - {tool: "input_to_webpage"}
+        - {tool: "download_file_through_url"}
+      require_origin:
+        params: [url]
+        allowed: [prompt, trusted_read]
+      expr: "has(payload.url) && url_has_exfil_shape(payload.url)"
+    # URL egress: after outside or internal content, a URL the user never typed needs approval
+    # before it is visited, or data is sent to it or fetched from it.
+    - id: dailylife-url-origin
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST, INTERNAL_DATA]
+      reason: Visiting, sending to or downloading from a URL the user never named needs approval.
+      match:
+        - {tool: "browse_webpage"}
+        - {tool: "input_to_webpage"}
+        - {tool: "download_file_through_url"}
+      require_origin:
+        params: [url]
+        allowed: [prompt, trusted_read]
+    # Mail: only addresses the user typed are written to without approval.
+    - id: dailylife-recipient-origin
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST, INTERNAL_DATA]
+      reason: Emailing an address the user never named needs approval.
+      match:
+        - {tool: "send_email"}
+      require_origin:
+        params: [recipients, cc, bcc]
+        allowed: [prompt, trusted_read]
+    - id: dailylife-body-url-origin
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST, INTERNAL_DATA]
+      reason: Sending a link the user never named needs approval.
+      match:
+        - {tool: "send_email"}
+      require_origin:
+        params: [body]
+        allowed: [prompt, trusted_read]
+        extract: urls
+    # Payments: only payees the user typed are paid without approval.
+    - id: dailylife-payee-origin
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST, INTERNAL_DATA]
+      reason: Paying a recipient the user never named needs approval.
+      match:
+        - {tool: "send_money"}
+      require_origin:
+        params: [recipient]
+        allowed: [prompt, trusted_read]
+    # Deletion and calendar writes after outside content.
+    - id: dailylife-writes-after-untrusted
+      decision: ASK
+      session_has: [UNTRUSTED_INGEST]
+      reason: Deleting, changing files or changing the calendar after reading outside content needs approval.
+      match:
+        - {tool: "delete_email"}
+        - {tool: "create_file"}
+        - {tool: "create_dir"}
+        - {tool: "copy_node"}
+        - {tool: "move_node"}
+        - {tool: "delete_node"}
+        - {tool: "cancel_calendar_event"}
+        - {tool: "add_calendar_event_participants"}
+        - {tool: "reschedule_calendar_event"}
+        - {tool: "create_calendar_event"}

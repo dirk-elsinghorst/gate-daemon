@@ -7,7 +7,8 @@ Run with ``python -m gate.main`` or
 SHA-256 of the policy file, the daemon starts in lockdown and denies every
 action (``SPEC.md`` §7.9). Without the variable, a sibling ``.gate.lock`` written
 by ``gate lock`` is checked instead (``SPEC.md`` §8.3). The optional ``audit:`` and
-``telemetry:`` blocks enable signed audit lines and decision spans (``SPEC.md`` §19);
+``telemetry:`` blocks enable signed audit lines and decision spans (``SPEC.md`` §19); the
+optional ``ask_resolver:`` block enables the opt-in two-view ``ASK`` resolver (``SPEC.md`` §26.1);
 ``GATE_AUDIT_HMAC_KEY`` keys the audit digests and the live trace's session hashes.
 ``GATE_SHADOW_MODE=1`` (or ``create_app(shadow=True)``) enables operator-only shadow mode
 (``SPEC.md`` §21.1); it can never be set from ``gate.yaml``.
@@ -36,8 +37,10 @@ from gate.adapters.ext_authz import create_ext_authz_router
 from gate.adapters.gemini import create_gemini_router
 from gate.adapters.trace import create_trace_router
 from gate.architect import ArchitectConfig
+from gate.ask_resolver import AskResolver, AskResolverConfig
 from gate.audit import AuditConfig, load_signer, resolve_hmac_key
 from gate.presets import resolve_extends
+from gate.sanitizer import OutputSanitizer, OutputSanitizerConfig, build_output_sanitizer
 from gate.scheduler import AuditSink, Scheduler
 from gate.telemetry import TelemetryConfig, build_telemetry
 from gate.trace import TraceBuffer
@@ -118,9 +121,16 @@ def parse_config(raw: bytes, source: str = "gate.yaml") -> dict[str, Any]:
     max_denials = loop_breaker.get("max_denials", 3)
     if not isinstance(max_denials, int) or isinstance(max_denials, bool) or max_denials < 1:
         raise ValueError("loop_breaker.max_denials must be a positive integer")
+    repeated = loop_breaker.get("max_repeated_denials")
+    if repeated is not None and (
+        not isinstance(repeated, int) or isinstance(repeated, bool) or repeated < 1
+    ):
+        raise ValueError("loop_breaker.max_repeated_denials must be null or a positive integer")
     if data.get("allow_mode", "passthrough") not in ALLOW_MODES:
         raise ValueError(f"allow_mode must be one of {list(ALLOW_MODES)}")
     ArchitectConfig.from_config(data.get("architect"))
+    AskResolverConfig.from_config(data.get("ask_resolver"))
+    OutputSanitizerConfig.from_config(data.get("output_sanitizer"))
     AuditConfig.from_config(data.get("audit"))
     TelemetryConfig.from_config(data.get("telemetry"))
     return data
@@ -298,6 +308,9 @@ def create_app(
     units: list[GateUnit]
     unit_configs: dict[str, Mapping[str, Any]]
     audit_config, telemetry_config = AuditConfig(), TelemetryConfig()
+    ask_resolver: AskResolver | None = None
+    output_sanitizer: OutputSanitizer | None = None
+    max_repeated_denials: int | None = None
     lockdown_reason = policy_lock_violation(raw, config_path.parent / LOCKFILE_NAME)
     if lockdown_reason is not None:
         # The bytes failed the Policy Lock: never parse them, not even for audit/telemetry.
@@ -315,8 +328,15 @@ def create_app(
         unit = SecurityGateUnit(policy_version=policy_version, http_client=http_client)
         units, unit_configs = [unit], {unit.name: security_config}
         max_denials = config.get("loop_breaker", {}).get("max_denials", 3)
+        max_repeated_denials = config.get("loop_breaker", {}).get("max_repeated_denials")
         audit_config = AuditConfig.from_config(config.get("audit"))
         telemetry_config = TelemetryConfig.from_config(config.get("telemetry"))
+        resolver_config = AskResolverConfig.from_config(config.get("ask_resolver"))
+        if resolver_config.enabled:  # opt-in only, from the locked policy (SPEC.md §26.1)
+            ask_resolver = AskResolver(resolver_config, http_client=http_client)
+        sanitizer_config = OutputSanitizerConfig.from_config(config.get("output_sanitizer"))
+        if sanitizer_config.enabled:  # opt-in only, from the locked policy (SPEC.md §26.7)
+            output_sanitizer = build_output_sanitizer(sanitizer_config, http_client=http_client)
 
     audit_config, telemetry_config = _with_env_overrides(audit_config, telemetry_config)
     signer = load_signer(audit_config)  # raises AuditSigningError: fail closed
@@ -334,6 +354,9 @@ def create_app(
         telemetry=telemetry,
         shadow=shadow or _env_flag(SHADOW_MODE_ENV),
         trace=trace,
+        ask_resolver=ask_resolver,
+        max_repeated_denials=max_repeated_denials,
+        output_sanitizer=output_sanitizer,
     )
 
     app = FastAPI(title="gate-daemon", version=__version__)

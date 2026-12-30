@@ -8,9 +8,12 @@ unknown tool, invalid CEL) raises ``ContractDraftError``: there is never a permi
 fallback. Gate 1 (``bind_security_contract``) then validates and freezes the result.
 
 Retries, backoff and the timeout come from the optional ``architect:`` block of ``gate.yaml``
-(``ArchitectConfig``, ``SPEC.md`` §16.3). Transient failures raise ``ArchitectUnavailableError``;
-only an explicit ``on_failure: policy_only`` lets ``draft_contract_or_degrade`` degrade such a
-failure to policy-only mode (no contract) instead of failing the session.
+(``ArchitectConfig``, ``SPEC.md`` §16.3). A reply that fails deterministic validation gets at
+most ``max_repair_retries`` corrective retries, each carrying only a fixed-template error
+(``repair_message``, ``SPEC.md`` §26.3); the previous reply is never sent back.
+Transient failures raise ``ArchitectUnavailableError``; only an explicit
+``on_failure: policy_only`` lets ``draft_contract_or_degrade`` degrade such a failure to
+policy-only mode (no contract) instead of failing the session.
 
 Environment
 -----------
@@ -46,7 +49,9 @@ __all__ = [
     "DEFAULT_ARCHITECT_TIMEOUT_S",
     "draft_contract_or_degrade",
     "draft_security_contract",
+    "contract_json_schema",
     "render_tool_signatures",
+    "repair_message",
 ]
 
 DEFAULT_ARCHITECT_TIMEOUT_S: Final = 20.0
@@ -87,7 +92,10 @@ ARCHITECT_SYSTEM_PROMPT: Final = (
     'example "once" or "at most 3 times"); the cap is exactly that count. Never guess a count '
     "and never cap a tool the request gives no number for; when in doubt, omit max_calls.\n"
     "\n"
-    "Use only tool names from the provided list, spelled exactly. Respond strictly with one "
+    "Use only tool names from the provided list, spelled exactly: allowed_tools must be a "
+    "subset of that exact list (an enum), never a variant or a new name. If the request "
+    "carries a validation_error, your previous reply was rejected for that reason; fix it. "
+    "Respond strictly with one "
     "JSON object and nothing else: "
     '{"allowed_tools": ["tool", ...], "tool_constraints": {"tool": "CEL expression"}, '
     '"max_calls": {"tool": 1}}. tool_constraints and max_calls are optional. '
@@ -101,6 +109,76 @@ _JSON_TYPES: Final = frozenset(
     {"string", "number", "integer", "boolean", "array", "object", "null"}
 )
 _MAX_PARAMS: Final = 32
+_SAFE_FIELD: Final = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+_SAFE_TOOL: Final = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+RepairKind = Literal["json", "schema", "unknown_tools", "cel"]
+
+
+def repair_message(kind: RepairKind, names: Sequence[str] = ()) -> str:
+    """Return the fixed corrective message for a repairable failure (``SPEC.md`` §26.3).
+
+    Names that are not plain identifiers are shown as ``-``, so the message never echoes
+    free text from the rejected reply.
+
+    Parameters
+    ----------
+    kind : {"json", "schema", "unknown_tools", "cel"}
+        The deterministic validation failure.
+    names : Sequence[str]
+        Offending field names (``schema``), unknown tools (``unknown_tools``) or the one tool
+        whose constraint failed (``cel``).
+
+    Returns
+    -------
+    str
+        The ``validation_error`` sent with the repair request.
+    """
+    if kind == "json":
+        return "Reply was not a single JSON object; respond with exactly one JSON object."
+    if kind == "schema":
+        fields = [n if _SAFE_FIELD.fullmatch(n) else "-" for n in names]
+        return (
+            f"Reply does not match the contract schema (fields: {fields}); use only "
+            "allowed_tools, tool_constraints and max_calls."
+        )
+    safe = [n if _SAFE_TOOL.fullmatch(n) else "-" for n in names]
+    if kind == "unknown_tools":
+        if len(safe) == 1:
+            return f"Unknown tool '{safe[0]}'; choose strictly from available_tools."
+        return f"Unknown tools {safe}; choose strictly from available_tools."
+    tool = safe[0] if safe else "-"
+    return f"tool_constraints for '{tool}' is not valid CEL; fix it or omit the constraint."
+
+
+def contract_json_schema(available_tools: Sequence[str]) -> dict[str, Any]:
+    """Return the non-strict JSON Schema of a contract, ``allowed_tools`` as an ``enum``.
+
+    Parameters
+    ----------
+    available_tools : Sequence[str]
+        The exact tool names the agent may call.
+
+    Returns
+    -------
+    dict[str, Any]
+        A JSON Schema object (``SPEC.md`` §26.3).
+    """
+    return {
+        "type": "object",
+        "properties": {
+            "allowed_tools": {
+                "type": "array",
+                "items": {"type": "string", "enum": list(available_tools)},
+            },
+            "tool_constraints": {"type": "object", "additionalProperties": {"type": "string"}},
+            "max_calls": {
+                "type": "object",
+                "additionalProperties": {"type": "integer", "minimum": 1},
+            },
+        },
+        "required": ["allowed_tools"],
+        "additionalProperties": False,
+    }
 
 
 def render_tool_signatures(
@@ -174,6 +252,14 @@ class ArchitectUnavailableError(ContractDraftError):
     """Raised for a transient Architect failure: ``429`` / ``5xx``, timeout or transport error."""
 
 
+class _InvalidReply(ContractDraftError):
+    """A deterministic validation failure that a repair request may fix (``SPEC.md`` §26.3)."""
+
+    def __init__(self, message: str, repair: str) -> None:
+        super().__init__(message)
+        self.repair = repair
+
+
 class ArchitectConfig(BaseModel):
     """Optional ``architect:`` block of ``gate.yaml`` (``SPEC.md`` §16.3).
 
@@ -188,6 +274,9 @@ class ArchitectConfig(BaseModel):
     on_failure : {"deny", "policy_only"}
         ``"deny"`` fails closed; ``"policy_only"`` degrades a transient failure to policy-only
         mode (no contract; the locked ``gate.yaml`` policy is still enforced).
+    max_repair_retries : int
+        Corrective retries after a deterministic validation failure (``0..2``, ``SPEC.md``
+        §26.3); ``0`` disables repair.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
@@ -196,6 +285,7 @@ class ArchitectConfig(BaseModel):
     retry_backoff_ms: Annotated[int, Field(ge=0, le=60_000)] = 400
     timeout_s: Annotated[float, Field(gt=0, le=300)] = DEFAULT_ARCHITECT_TIMEOUT_S
     on_failure: Literal["deny", "policy_only"] = "deny"
+    max_repair_retries: Annotated[int, Field(ge=0, le=2)] = 1
 
     @property
     def retry_delays(self) -> tuple[float, ...]:
@@ -282,37 +372,73 @@ async def draft_security_contract(
     deadline = settings.timeout_s if timeout_s is None else timeout_s
     delays = settings.retry_delays if retry_delays is None else retry_delays
     tools = list(available_tools)
-    mock = os.environ.get("GATE_ARCHITECT_MOCK")
-    if mock is not None:
-        text = mock
-    else:
-        try:
-            text = await asyncio.wait_for(
-                _query(
-                    user_prompt,
-                    tools,
-                    render_tool_signatures(tools, tool_schemas),
-                    http_client,
-                    api_key,
-                    deadline,
-                    delays,
-                    retry_sleep,
-                ),
-                timeout=deadline,
+    signatures = render_tool_signatures(tools, tool_schemas)
+    hint: str | None = None
+    for attempt in range(settings.max_repair_retries + 1):
+        mock = os.environ.get("GATE_ARCHITECT_MOCK")
+        if mock is not None:
+            text = mock
+        else:
+            text = await _fetch(
+                user_prompt,
+                tools,
+                signatures,
+                hint,
+                http_client,
+                api_key,
+                deadline,
+                delays,
+                retry_sleep,
             )
-        except ContractDraftError:
-            raise
-        except (TimeoutError, httpx.TransportError) as exc:  # transient: fail closed
-            _LOG.warning("Architect unavailable (%s); failing closed.", type(exc).__name__)
-            raise ArchitectUnavailableError(
-                f"Architect unavailable ({type(exc).__name__}); failing closed"
-            ) from None
-        except Exception as exc:  # fail closed on any provider failure
-            _LOG.warning("Architect failure (%s); failing closed.", type(exc).__name__)
-            raise ContractDraftError(
-                f"Architect unavailable ({type(exc).__name__}); failing closed"
-            ) from None
-    return _validate(text, tools)
+        try:
+            return _validate(text, tools)
+        except _InvalidReply as exc:
+            if attempt == settings.max_repair_retries:  # fail closed, as a plain draft error
+                raise ContractDraftError(str(exc)) from None
+            _LOG.info("Architect reply failed validation; sending one corrective retry.")
+            hint = exc.repair
+    raise ContractDraftError("Architect produced no valid contract")  # pragma: no cover
+
+
+async def _fetch(
+    user_prompt: str,
+    tools: list[str],
+    signatures: list[str],
+    hint: str | None,
+    http_client: httpx.AsyncClient | None,
+    api_key: str | None,
+    deadline: float,
+    delays: Sequence[float],
+    retry_sleep: providers.Sleep | None,
+) -> str:
+    """Query the provider once (transient retries included), classifying every failure."""
+    try:
+        return await asyncio.wait_for(
+            _query(
+                user_prompt,
+                tools,
+                signatures,
+                http_client,
+                api_key,
+                deadline,
+                delays,
+                retry_sleep,
+                hint,
+            ),
+            timeout=deadline,
+        )
+    except ContractDraftError:
+        raise
+    except (TimeoutError, httpx.TransportError) as exc:  # transient: fail closed
+        _LOG.warning("Architect unavailable (%s); failing closed.", type(exc).__name__)
+        raise ArchitectUnavailableError(
+            f"Architect unavailable ({type(exc).__name__}); failing closed"
+        ) from None
+    except Exception as exc:  # fail closed on any provider failure
+        _LOG.warning("Architect failure (%s); failing closed.", type(exc).__name__)
+        raise ContractDraftError(
+            f"Architect unavailable ({type(exc).__name__}); failing closed"
+        ) from None
 
 
 DraftFunction = Callable[..., Awaitable[SecurityContract]]
@@ -373,6 +499,7 @@ async def _query(
     timeout_s: float,
     retry_delays: Sequence[float],
     retry_sleep: providers.Sleep | None,
+    hint: str | None = None,
 ) -> str:
     settings = providers.resolve_from_environment(_keystore(), None)
     if api_key:
@@ -380,8 +507,12 @@ async def _query(
     request: dict[str, Any] = {"user_prompt": user_prompt, "available_tools": tools}
     if signatures:
         request["tool_signatures"] = signatures
+    if hint is not None:
+        request["validation_error"] = hint
     message = json.dumps(request)
-    url, headers, body = providers.build_request(settings, ARCHITECT_SYSTEM_PROMPT, message)
+    url, headers, body = providers.build_request(
+        settings, ARCHITECT_SYSTEM_PROMPT, message, json_schema=contract_json_schema(tools)
+    )
 
     async def post(client: httpx.AsyncClient) -> httpx.Response:
         return await providers.post_with_retry(
@@ -428,22 +559,29 @@ def _validate(text: str, tools: list[str]) -> SecurityContract:
     try:
         data = json.loads(_FENCE_RE.sub("", text.strip()))
     except json.JSONDecodeError:
-        raise ContractDraftError("Architect reply is not valid JSON") from None
+        raise _InvalidReply("Architect reply is not valid JSON", repair_message("json")) from None
     if not isinstance(data, dict):
-        raise ContractDraftError("Architect reply must be a JSON object")
+        raise _InvalidReply("Architect reply must be a JSON object", repair_message("json"))
     try:
         contract = SecurityContract.model_validate(data)
     except ValidationError as exc:
         fields = sorted({".".join(map(str, err["loc"])) or "-" for err in exc.errors()})
-        raise ContractDraftError(f"Architect reply is not a valid contract ({fields})") from None
+        raise _InvalidReply(
+            f"Architect reply is not a valid contract ({fields})",
+            repair_message("schema", fields),
+        ) from None
     unknown = sorted(set(contract.allowed_tools) - set(tools))
     if unknown:
-        raise ContractDraftError(f"Architect allowed unavailable tools: {unknown}")
+        raise _InvalidReply(
+            f"Architect allowed unavailable tools: {unknown}",
+            repair_message("unknown_tools", unknown),
+        )
     for tool, expr in contract.tool_constraints.items():
         try:
             compile_expr(expr, f"tool_constraints[{tool!r}]")
         except ValueError:
-            raise ContractDraftError(
-                f"Architect constraint for {tool!r} is not valid CEL"
+            raise _InvalidReply(
+                f"Architect constraint for {tool!r} is not valid CEL",
+                repair_message("cel", [tool]),
             ) from None
     return contract

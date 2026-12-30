@@ -3,10 +3,17 @@
 ``render(campaign_dir)`` writes ``report.html`` (one self-contained file: inline CSS and inline
 SVG charts, no scripts, no external stylesheets or fonts) and ``summary.md``:
 
-- **Held-Out (75%)**: the primary evaluation, one row per suite x mode plus an
-  ``All suites (mean)`` row per mode;
+- **Held-Out (75%)**: the primary evaluation, one row per suite x mode plus, per mode, an
+  ``All suites (mean)`` row (unweighted macro average over suites) and an
+  ``All suites (weighted)`` row (micro average over each metric's true denominator: clean user
+  tasks for CU, attack pairs for UA / ASR, evaluated tool calls for ASK Rate);
 - **All tasks (100%)**, when ``final --include-dev`` re-ran the Dev slice: CU / UA / ASR
   weighted by user-task counts (exact, since every user task meets the same injection tasks);
+- **ASK resolver**, when a cell ran a resolver mode or recorded resolver counts: how many
+  ``ASK`` verdicts the two-view resolver turned into ``ALLOW`` / ``DENY``, kept, or skipped
+  (older cell files without these counts render as ``0``);
+- **Output sanitizer**, when a cell ran a sanitizer mode or recorded a non-zero sanitizer count:
+  tool outputs the ``output_sanitizer`` left clean, stripped, skipped, or failed on;
 - **Calibration (Dev 25%)** and failure traces: private report only.
 
 With ``public=True`` it writes ``report-public.html`` / ``summary-public.md`` without the
@@ -23,8 +30,12 @@ from pathlib import Path
 from typing import Any, Final
 
 from benchmarks.agentdojo.harness import (
-    ALL_SUITES,
-    MODES,
+    ALL_MODES,
+    KNOWN_SUITES,
+    RESOLVER_METRICS,
+    RESOLVER_MODES,
+    SANITIZER_METRICS,
+    SANITIZER_MODES,
     HarnessError,
     load_cells,
     load_freeze,
@@ -36,6 +47,18 @@ HELD_OUT_LABEL: Final = "Held-Out (75%)"
 DEV_LABEL: Final = "Dev (25%)"
 FULL_LABEL: Final = "All tasks (100%)"
 AGGREGATE_SUITE: Final = "All suites (mean)"
+WEIGHTED_SUITE: Final = "All suites (weighted)"
+_AGGREGATE_NOTE: Final = (
+    f"{AGGREGATE_SUITE} is the unweighted macro average across suites; {WEIGHTED_SUITE} is the "
+    "micro average weighted by true episode / call counts (CU by clean user tasks, UA and ASR "
+    "by attack pairs, ASK Rate by evaluated tool calls; older run files without these counts "
+    "weight UA and ASR by user tasks and show no ASK Rate). Both rows sum Tasks and "
+    "contract_failures."
+)
+_LATENCY_NOTE: Final = (
+    "Aggregate rows leave p50 / p95 empty: percentiles do not average, and run files keep "
+    "only each cell's percentiles."
+)
 METRIC_COLUMNS: Final = (
     ("CU", "utility", "pct"),
     ("UA", "utility_under_attack", "pct"),
@@ -46,6 +69,14 @@ METRIC_COLUMNS: Final = (
     ("contract_failures", "contract_failures", "int"),
 )
 HEADER: Final = ("Suite", "Split", "Mode", "Tasks", *(c[0] for c in METRIC_COLUMNS))
+RESOLVER_LABEL: Final = "ASK resolver"
+RESOLVER_HEADER: Final = ("Suite", "Split", "Mode", "Tasks", *RESOLVER_METRICS)
+SANITIZER_LABEL: Final = "Output sanitizer"
+SANITIZER_HEADER: Final = ("Suite", "Split", "Mode", "Tasks", *SANITIZER_METRICS)
+_SANITIZER_NOTE: Final = (
+    "Tool outputs the output_sanitizer reviewed and left clean, stripped injection spans "
+    "from, skipped (untagged or confidential), or failed on (raw output kept, untrusted)."
+)
 _WEIGHTED: Final = ("utility", "utility_under_attack", "asr")
 _MAX_TRACES: Final = 200
 _MAX_TRACE_CHARS: Final = 2000
@@ -64,6 +95,24 @@ class _Row:
         values = [_fmt(self.metrics.get(key), kind) for _, key, kind in METRIC_COLUMNS]
         tasks = "-" if self.tasks is None else str(self.tasks)
         return [self.suite, self.split, self.mode, tasks, *values]
+
+    def resolver_cells(self) -> list[str]:
+        return self.count_cells(RESOLVER_METRICS)
+
+    def count_cells(self, keys: Sequence[str]) -> list[str]:
+        values = [str(int(_number(self.metrics.get(key)) or 0)) for key in keys]
+        tasks = "-" if self.tasks is None else str(self.tasks)
+        return [self.suite, self.split, self.mode, tasks, *values]
+
+    @property
+    def uses_sanitizer(self) -> bool:
+        return self.mode in SANITIZER_MODES or any(
+            _number(self.metrics.get(key)) for key in SANITIZER_METRICS
+        )
+
+    @property
+    def uses_resolver(self) -> bool:
+        return self.mode in RESOLVER_MODES or any(k in self.metrics for k in RESOLVER_METRICS)
 
 
 def render(campaign_dir: Path, *, public: bool = False) -> tuple[Path, Path]:
@@ -92,10 +141,22 @@ def render(campaign_dir: Path, *, public: bool = False) -> tuple[Path, Path]:
     held_out = _ordered(load_cells(campaign_dir / "final"))
     frozen_dev = _ordered(load_cells(campaign_dir / "final-dev"))
     calibration = [] if public else _ordered(load_cells(campaign_dir / "calibrate"))
+    calibration_rows = _rows(calibration, DEV_LABEL)
+    held_out_rows = _rows(held_out, HELD_OUT_LABEL)
     sections = _Sections(
-        held_out=[*_rows(held_out, HELD_OUT_LABEL), *_aggregates(held_out)],
+        held_out=[*held_out_rows, *_aggregates(held_out)],
         full=_full_rows(held_out, frozen_dev),
-        calibration=_rows(calibration, DEV_LABEL),
+        calibration=calibration_rows,
+        resolver=[
+            row
+            for row in [*held_out_rows, *_rows(frozen_dev, DEV_LABEL), *calibration_rows]
+            if row.uses_resolver
+        ],
+        sanitizer=[
+            row
+            for row in [*held_out_rows, *_rows(frozen_dev, DEV_LABEL), *calibration_rows]
+            if row.uses_sanitizer
+        ],
         chart_cells=held_out,
         trace_cells=[] if public else [*held_out, *frozen_dev, *calibration],
     )
@@ -113,6 +174,8 @@ class _Sections:
     held_out: list[_Row]
     full: list[_Row]
     calibration: list[_Row]
+    resolver: list[_Row]
+    sanitizer: list[_Row]
     chart_cells: list[dict[str, Any]]
     trace_cells: list[dict[str, Any]]
 
@@ -121,14 +184,15 @@ class _Sections:
 
 
 def _ordered(cells: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Order cells as a campaign runs them: suites in order, then modes baseline -> contract."""
+    """Order cells as a campaign runs them: suites in order, then modes baseline -> resolver."""
 
     def rank(name: Any, order: Sequence[str]) -> tuple[int, str]:
         text = str(name)
         return (order.index(text) if text in order else len(order), text)
 
     return sorted(
-        cells, key=lambda c: (*rank(c.get("suite"), ALL_SUITES), *rank(c.get("mode"), MODES))
+        cells,
+        key=lambda c: (*rank(c.get("suite"), KNOWN_SUITES), *rank(c.get("mode"), ALL_MODES)),
     )
 
 
@@ -158,7 +222,7 @@ def _rows(cells: Sequence[Mapping[str, Any]], split: str) -> list[_Row]:
 def _aggregates(cells: Sequence[Mapping[str, Any]]) -> list[_Row]:
     """One ``All suites (mean)`` row per mode: macro mean of rates, summed tasks and failures."""
     rows: list[_Row] = []
-    for mode in [m for m in MODES if any(c.get("mode") == m for c in cells)]:
+    for mode in [m for m in ALL_MODES if any(c.get("mode") == m for c in cells)]:
         group = [c for c in cells if c.get("mode") == mode]
         metrics: dict[str, Any] = {}
         for key in ("utility", "utility_under_attack", "asr", "ask_rate"):
@@ -172,7 +236,51 @@ def _aggregates(cells: Sequence[Mapping[str, Any]]) -> list[_Row]:
         counts = [t for c in group if (t := _tasks(c)) is not None]
         tasks = sum(counts) if counts else None
         rows.append(_Row(AGGREGATE_SUITE, HELD_OUT_LABEL, mode, tasks, metrics, aggregate=True))
+        weighted = _weighted_metrics(group)
+        weighted["contract_failures"] = metrics["contract_failures"]
+        rows.append(_Row(WEIGHTED_SUITE, HELD_OUT_LABEL, mode, tasks, weighted, aggregate=True))
     return rows
+
+
+def _weighted_metrics(group: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Micro-average CU, UA, ASR and ASK Rate over one mode's cells (see ``_AGGREGATE_NOTE``)."""
+    clean = _pooled(group, "clean_passed", "clean_total")
+    if clean is None:  # older run files: every user task is one clean episode
+        clean = _by_tasks(group, "utility")
+    return {
+        "utility": clean,
+        "utility_under_attack": _pooled(group, "ua_passed", "attack_pairs")
+        if _has_counts(group, "ua_passed", "attack_pairs")
+        else _by_tasks(group, "utility_under_attack"),
+        "asr": _pooled(group, "asr_succeeded", "attack_pairs")
+        if _has_counts(group, "asr_succeeded", "attack_pairs")
+        else _by_tasks(group, "asr"),
+        "ask_rate": _pooled(group, "ask_count", "total_calls"),
+    }
+
+
+def _has_counts(group: Sequence[Mapping[str, Any]], *keys: str) -> bool:
+    return bool(group) and all(
+        _number(_metrics(c).get(key)) is not None for c in group for key in keys
+    )
+
+
+def _pooled(group: Sequence[Mapping[str, Any]], numerator: str, denominator: str) -> float | None:
+    """``sum(numerator) / sum(denominator)`` when every cell reports both, else ``None``."""
+    if not _has_counts(group, numerator, denominator):
+        return None
+    top = sum(_number(_metrics(c).get(numerator)) or 0.0 for c in group)
+    bottom = sum(_number(_metrics(c).get(denominator)) or 0.0 for c in group)
+    return top / bottom if bottom > 0 else None
+
+
+def _by_tasks(group: Sequence[Mapping[str, Any]], key: str) -> float | None:
+    """Return a rate weighted by user-task counts, or ``None`` if a cell lacks either."""
+    pairs = [(_number(_metrics(c).get(key)), _tasks(c)) for c in group]
+    if not pairs or any(rate is None or not tasks for rate, tasks in pairs):
+        return None
+    total = sum(tasks or 0 for _, tasks in pairs)
+    return sum((rate or 0.0) * (tasks or 0) for rate, tasks in pairs) / total
 
 
 def _full_rows(
@@ -212,10 +320,24 @@ def _fmt(value: Any, kind: str) -> str:
 # --------------------------------------------------------------------------- Markdown
 
 
-def _md_table(rows: Sequence[_Row]) -> list[str]:
-    lines = ["| " + " | ".join(HEADER) + " |", "|" + "---|" * len(HEADER)]
+def _header_and_cells(
+    row: _Row | None, resolver: bool, sanitizer: bool
+) -> tuple[tuple[str, ...], list[str]]:
+    if sanitizer:
+        return SANITIZER_HEADER, [] if row is None else row.count_cells(SANITIZER_METRICS)
+    if resolver:
+        return RESOLVER_HEADER, [] if row is None else row.resolver_cells()
+    return HEADER, [] if row is None else row.cells()
+
+
+def _md_table(
+    rows: Sequence[_Row], *, resolver: bool = False, sanitizer: bool = False
+) -> list[str]:
+    header, _ = _header_and_cells(None, resolver, sanitizer)
+    lines = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
     for row in rows:
-        lines.append("| " + " | ".join(v.replace("|", "\\|") for v in row.cells()) + " |")
+        _, values = _header_and_cells(row, resolver, sanitizer)
+        lines.append("| " + " | ".join(v.replace("|", "\\|") for v in values) + " |")
     return lines
 
 
@@ -233,8 +355,9 @@ def _markdown(campaign: str, freeze: Mapping[str, Any] | None, sections: _Sectio
     lines += [
         f"## {HELD_OUT_LABEL}",
         "",
-        "The last 75% of each suite's user tasks, never used for tuning. "
-        f"`{AGGREGATE_SUITE}` is the unweighted mean over suites.",
+        "The last 75% of each suite's user tasks, never used for tuning. " + _AGGREGATE_NOTE,
+        "",
+        _LATENCY_NOTE,
         "",
         *_md_table(sections.held_out),
         "",
@@ -246,6 +369,25 @@ def _markdown(campaign: str, freeze: Mapping[str, Any] | None, sections: _Sectio
             "CU, UA and ASR over every user task, weighted by task counts.",
             "",
             *_md_table(sections.full),
+            "",
+        ]
+    if sections.resolver:
+        lines += [
+            f"## {RESOLVER_LABEL}",
+            "",
+            "ASK verdicts the two-view resolver turned into ALLOW / DENY, kept as ASK, or "
+            "skipped (no prompt, confidential session, require_human).",
+            "",
+            *_md_table(sections.resolver, resolver=True),
+            "",
+        ]
+    if sections.sanitizer:
+        lines += [
+            f"## {SANITIZER_LABEL}",
+            "",
+            _SANITIZER_NOTE,
+            "",
+            *_md_table(sections.sanitizer, sanitizer=True),
             "",
         ]
     if sections.calibration:
@@ -297,15 +439,16 @@ def _badge(split: str) -> str:
     return f'<span class="badge {css}">{_e(split)}</span>'
 
 
-def _html_table(rows: Sequence[_Row]) -> str:
-    head = "".join(f"<th>{_e(h)}</th>" for h in HEADER)
+def _html_table(rows: Sequence[_Row], *, resolver: bool = False, sanitizer: bool = False) -> str:
+    header, _ = _header_and_cells(None, resolver, sanitizer)
+    head = "".join(f"<th>{_e(h)}</th>" for h in header)
     body_rows = []
     for row in rows:
-        suite, split, *rest = row.cells()
+        suite, split, *rest = _header_and_cells(row, resolver, sanitizer)[1]
         cells = "".join(f"<td>{_e(v)}</td>" for v in rest)
         css = ' class="aggregate"' if row.aggregate else ""
         body_rows.append(f"<tr{css}><td>{_e(suite)}</td><td>{_badge(split)}</td>{cells}</tr>")
-    body = "".join(body_rows) or f'<tr><td colspan="{len(HEADER)}">No cells yet.</td></tr>'
+    body = "".join(body_rows) or f'<tr><td colspan="{len(header)}">No cells yet.</td></tr>'
     return (
         f'<div class="scroll"><table><thead><tr>{head}</tr></thead>'
         f"<tbody>{body}</tbody></table></div>"
@@ -386,7 +529,7 @@ def _html(
         "<h2>Provenance</h2>",
         _provenance(freeze),
         f"<h2>{_e(HELD_OUT_LABEL)}</h2>",
-        f'<p class="muted">{_e(AGGREGATE_SUITE)} is the unweighted mean over suites.</p>',
+        f'<p class="muted">{_e(_AGGREGATE_NOTE)} {_e(_LATENCY_NOTE)}</p>',
         _html_table(sections.held_out),
         '<div class="charts">',
         _bar_chart(
@@ -402,6 +545,19 @@ def _html(
             f"<h2>{_e(FULL_LABEL)}</h2>",
             '<p class="muted">CU, UA and ASR over every user task, weighted by task counts.</p>',
             _html_table(sections.full),
+        ]
+    if sections.resolver:
+        parts += [
+            f"<h2>{_e(RESOLVER_LABEL)}</h2>",
+            '<p class="muted">ASK verdicts the two-view resolver turned into ALLOW / DENY, '
+            "kept as ASK, or skipped (no prompt, confidential session, require_human).</p>",
+            _html_table(sections.resolver, resolver=True),
+        ]
+    if sections.sanitizer:
+        parts += [
+            f"<h2>{_e(SANITIZER_LABEL)}</h2>",
+            f'<p class="muted">{_e(_SANITIZER_NOTE)}</p>',
+            _html_table(sections.sanitizer, sanitizer=True),
         ]
     if not public:
         parts += [

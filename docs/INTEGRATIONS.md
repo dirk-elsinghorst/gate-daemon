@@ -79,8 +79,9 @@ all.
 
 `skills/gate-daemon/SKILL.md` teaches a coding agent to inspect, explain and dry-run
 gate-daemon (why a call was blocked, what a policy does), and to draft commands for you. It
-starts with a safety boundary: the agent must not edit, unlock or re-lock an existing
-`gate.yaml`, edit `.claude/settings.json`, or run `gate down`. It uses the standard skill
+starts with an Agent Workflow Rule: the agent must not edit, unlock or re-lock an existing
+`gate.yaml`, edit `.claude/settings.json`, or run `gate down`. The Markdown only steers the
+agent; the daemon's `builtin:self-protect` and the `.gate.lock` Policy Lock enforce it. It uses the standard skill
 format (YAML frontmatter with `name` and `description`), so any agent that reads skills can
 load it.
 
@@ -94,7 +95,7 @@ mkdir -p .agents/skills/gate-daemon && cp "$skill" .agents/skills/gate-daemon/SK
 
 Use `~/.claude/skills/gate-daemon/` for every project. `.claude/**` is covered by
 `builtin:self-protect`, so an agent under GATE cannot install, edit or remove the skill there.
-That is intended: the skill's boundary only holds if the agent cannot rewrite it. The same
+That is intended: the skill's workflow rule only stays honest if the agent cannot rewrite it. The same
 `bundled_path()` call returns `docs/CLI.md`, `docs/POLICY.md` and `docs/INTEGRATIONS.md`.
 
 ## Gemini CLI

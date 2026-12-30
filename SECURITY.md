@@ -19,6 +19,26 @@ got.
 
 Fixes are released on the latest `0.3.x` line only.
 
+## Verifying Releases & SBOM
+
+Every release ships supply-chain evidence you can check before installing:
+
+- **SBOM:** each [GitHub Release](https://github.com/dirk-elsinghorst/gate-daemon/releases)
+  carries a CycloneDX 1.6 SBOM of the exact published wheel,
+  `gate-daemon-<version>-sbom.cdx.json`.
+- **Sigstore attestations:** <https://github.com/dirk-elsinghorst/gate-daemon/attestations>.
+- **PyPI publish provenance (PEP 740):** shown per file on <https://pypi.org/project/gate-daemon/>.
+
+Verify a downloaded wheel against its SBOM attestation with the GitHub CLI:
+
+```bash
+gh attestation verify gate_daemon-<version>-py3-none-any.whl \
+  --repo dirk-elsinghorst/gate-daemon --predicate-type https://cyclonedx.org/bom
+```
+
+Older Ubuntu `apt` builds of `gh` lack the `attestation` command; install `gh` from GitHub's
+official CLI package repository (<https://github.com/cli/cli#installation>) instead.
+
 ## Maintenance Posture
 
 `gate-daemon` is a free, volunteer-maintained open-source project, provided as-is under the
@@ -49,5 +69,26 @@ support obligation. Reports are read and handled on a best-effort basis.
 - obfuscated payloads that only the optional Wave 2 Blind Critic or OS sandboxing would catch,
   when those are disabled;
 - vulnerabilities in third-party agents, gateways or LLM providers themselves.
+
+**`ask_resolver` trust boundary:** the opt-in two-view ASK resolver assumes a trusted,
+uncontaminated initial user prompt, such as a human developer at a keyboard. If untrusted
+third-party text (tickets, issues, webhooks or end-user chat) enters the initial prompt slot,
+enabling it increases exposure to direct prompt injection, because that text decides which
+`ASK`s are approved. It must stay `enabled: false` in untrusted-user or untrusted-trigger
+pipelines. Injection through such a prompt in a pipeline that enabled it anyway is a deployment
+error, not a GATE vulnerability.
+
+**`output_sanitizer` is defense in depth, not a security boundary:** the opt-in output
+sanitizer (`SPEC.md` §26.7) is a probabilistic layer. Its reviewer, an LLM or a plugin, can
+miss an injection, be fooled by one, or strip benign text. The deterministic `PreToolUse`
+rules (`require_origin`, `DENY`, `require_human`, the Loop Breaker, the Policy Lock) remain the
+hard security floor: a `sanitized` value ranks below `prompt` and `trusted_read`, taint labels
+are never cleared, and any sanitizer failure keeps the raw output untrusted. Allow `sanitized`
+only for read-only, non-exfil actions. An injection that evades the sanitizer, and that no
+deterministic rule would have stopped, is not a GATE vulnerability. A failure of the fail-safe
+behavior or of the metadata-only audit is. Remote backends never receive output from sessions
+holding `SECRET` or `PII`. The sanitizer is anchored on the clean user prompt and sends it to
+its backend, so the `ask_resolver` trust boundary above applies to it too: untrusted text in the
+initial prompt slot could make it keep an injection.
 
 When in doubt, report privately anyway.

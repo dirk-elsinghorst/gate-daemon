@@ -402,6 +402,25 @@ Prints `provider`, `api_url`, `model` (each with its source: `env`, `config`, `d
 To turn the critic on, set `security_unit.critic_enabled: true` in the policy, or export
 `GATE_CRITIC_ENABLED=1` (which can only turn it on, never off).
 
+## Install the Agent Skill
+
+`skills/gate-daemon/SKILL.md` teaches a coding agent to inspect and explain gate-daemon. Install
+it yourself (not through the agent), globally, with whichever tool your agents use:
+
+```bash
+npx skills add dirk-elsinghorst/gate-daemon
+gemini skills install https://github.com/dirk-elsinghorst/gate-daemon --path skills/gate-daemon
+gh skill install dirk-elsinghorst/gate-daemon   # GitHub CLI builds that ship `gh skill`
+```
+
+Offline, or from a PyPI install, copy the wheel's own copy, which matches your version:
+
+```bash
+python -c "from gate.bundled_docs import bundled_path; print(bundled_path('skills/gate-daemon/SKILL.md'))"
+```
+
+See [INTEGRATIONS.md](INTEGRATIONS.md#agent-skill) for where each agent reads skills.
+
 ## Environment variables
 
 | Variable | Read by | Meaning |
@@ -424,6 +443,8 @@ To turn the critic on, set `security_unit.critic_enabled: true` in the policy, o
 | `GATE_CRITIC_MODEL` | daemon, CLI | Critic model override |
 | `GATE_CRITIC_MOCK` | daemon | Testing only: `allow`/`deny` replaces the critic call |
 | `GATE_ARCHITECT_MOCK` | benchmarks | Testing only: reply text for the security-contract drafter |
+| `GATE_ASK_RESOLVER_MOCK` | daemon | Testing only: `allow`/`ask`/`deny`, or `<routing>/<payload>`, replaces both `ASK` resolver views (read only when `ask_resolver.enabled: true`) |
+| `GATE_SANITIZER_MOCK` | daemon | Testing only: `pass`, `strip:<substring>` or `error` replaces the `output_sanitizer` backend call (read only when `output_sanitizer.enabled: true` in the locked policy; never enables it, ignored in lockdown) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | daemon | Enables OTLP/HTTP span export (needs `gate-daemon[otel-otlp]`) |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | daemon | Traces-only OTLP endpoint (also enables export) |
 | `OTEL_EXPORTER_OTLP_HEADERS` | daemon | Standard OTLP headers, e.g. `authorization=Bearer ...` (read by the exporter; never logged) |
