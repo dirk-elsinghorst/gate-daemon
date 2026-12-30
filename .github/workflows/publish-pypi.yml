@@ -55,6 +55,14 @@ jobs:
           /tmp/wheel-smoke/bin/pip install --no-cache-dir dist/*.whl
           /tmp/wheel-smoke/bin/gate demo --json
 
+      - name: Pack agent skill zip from installed wheel
+        env:
+          SKILL_ZIP: skill/gate-daemon-${{ steps.meta.outputs.version }}-skill.zip
+        run: |
+          # Kept outside dist/ so the PyPI upload only sees wheel + sdist.
+          /tmp/wheel-smoke/bin/python -I -m gate.skill_pack --out-dir skill
+          test -s "$SKILL_ZIP"
+
       - name: Generate CycloneDX SBOM from installed wheel
         env:
           VERSION: ${{ steps.meta.outputs.version }}
@@ -82,6 +90,13 @@ jobs:
         with:
           name: release-sbom
           path: sbom/
+
+      - name: Upload skill zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-skill
+          path: skill/
+          if-no-files-found: error
 
   publish-pypi:
     name: Publish to PyPI (OIDC)
@@ -125,6 +140,12 @@ jobs:
           name: release-sbom
           path: sbom/
 
+      - name: Download skill zip
+        uses: actions/download-artifact@v4
+        with:
+          name: release-skill
+          path: skill/
+
       - name: Generate Sigstore SBOM attestation
         uses: actions/attest@v4
         with:
@@ -140,5 +161,6 @@ jobs:
         run: |
           gh release upload "$TAG" \
             "sbom/gate-daemon-${VERSION}-sbom.cdx.json" \
+            "skill/gate-daemon-${VERSION}-skill.zip" \
             --repo "$GITHUB_REPOSITORY" \
             --clobber
