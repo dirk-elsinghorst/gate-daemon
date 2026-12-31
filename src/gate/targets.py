@@ -28,6 +28,11 @@ _WORD_BREAKS: Final = frozenset(" \t\n;&|()<>")
 #: Expansions, here-documents and compound commands whose quoting ``command_words`` cannot follow.
 _UNPARSED: Final = re.compile(r"\$['({\[]|`|<<|\[\[|\(\(")
 _ASSIGNMENT_RE: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+#: ``@path``, ``key=@path``, ``key=<path`` or ``key@path`` (``SPEC.md`` §7.5.2).
+_UPLOAD_RE: Final = re.compile(r"""(?:[^\s=@/\\"'{}]*=)?[@<](.+)|[^\s=@/\\"'{}]+@(.+)""", re.DOTALL)
+#: A value attached to a short option: ``-d@path``, or curl's ``-T`` after boolean flags.
+_ATTACHED_RE: Final = re.compile(r"-[A-Za-z][^\s=@/\\]*@(.+)|-[a-zSL]*T(.+)", re.DOTALL)
+_HEREDOC_RE: Final = re.compile(r"(?<!<)<<(?!<)-?[ \t]*(\\?['\"]?)([\w.-]+)")
 # Raw words containing shell expansion syntax can never be excluded (SPEC §8.1).
 _EXPANSION_CHARS: Final = frozenset("$`{}[]*?~\\")
 
@@ -138,18 +143,97 @@ def command_words(command: str) -> list[str]:
     list[str]
         Words with quotes resolved, and operator tokens.
     """
+    words: list[str] = []
+    for reading in _readings(command):
+        if words:
+            words.append(";")
+        words.extend(_lex(reading))
+    return words
+
+
+def _readings(command: str) -> tuple[str, ...]:
+    """Return the texts a shell may see once comments and line continuations are resolved."""
     readings: list[str] = []
     for text in dict.fromkeys((command, command.replace("\\\n", ""))):
         stripped, before = _strip_comments(text)
         readings.append(stripped)
         if _UNPARSED.search(before):
             readings.append(text)
-    words: list[str] = []
-    for reading in dict.fromkeys(readings):
-        if words:
-            words.append(";")
-        words.extend(_lex(reading))
-    return words
+    return tuple(dict.fromkeys(readings))
+
+
+def _drop_literal_heredocs(text: str) -> str:
+    """Remove here-document bodies with a quoted delimiter; a shell never expands them."""
+    if "<<" not in text:
+        return text
+    lines = text.split("\n")
+    kept: list[str] = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        kept.append(line)
+        index += 1
+        for match in _HEREDOC_RE.finditer(line):
+            end = index
+            while end < len(lines) and lines[end].strip() != match.group(2):
+                end += 1
+            if end == len(lines):  # not a here-document after all: keep the rest
+                return "\n".join([*kept, *lines[index:]])
+            if not match.group(1):  # expanded, but quotes in the body are plain text
+                kept.extend(re.sub("['\"]", " ", body) for body in lines[index:end])
+            index = end + 1
+    return "\n".join(kept)
+
+
+def _substitutions(text: str) -> list[str]:
+    """Return the text of every ``$(...)`` and backtick substitution, nested ones separately.
+
+    One pass that follows quotes: single-quoted and escaped text is never a substitution. An
+    unclosed one runs to the end of the text.
+    """
+    text = _drop_literal_heredocs(text)
+    found: list[str] = []
+    # Open constructs: (closing character, text so far, quote to restore). The first is ``text``.
+    stack: list[tuple[str, list[str], str]] = [("", [], "")]
+    quote = ""
+    index = 0
+    while index < len(text):
+        char = text[index]
+        closer, kept, outer = stack[-1]
+        step = 1
+        if char == "\\" and quote != "'":
+            step = 2
+            kept.append(text[index : index + 2])
+        elif quote == "'":
+            quote = "" if char == "'" else quote
+            kept.append(char)
+        elif char == "'" and not quote:
+            quote = char
+            kept.append(char)
+        elif char == "`" and closer == "`":
+            found.append("".join(kept))
+            stack.pop()
+            quote = outer
+        elif char == "`" or text.startswith("$(", index):
+            step = 1 if char == "`" else 2
+            kept.append(" ")
+            stack.append(("`" if char == "`" else ")", [], quote))
+            quote = ""
+        elif char == '"':
+            quote = "" if quote else '"'
+            kept.append(char)
+        elif char == "(" and not quote and len(stack) > 1:
+            kept.append(" ")
+            stack.append((")", [], quote))
+        elif char == ")" and not quote and closer == ")":
+            found.append("".join(kept))
+            stack.pop()
+            quote = outer
+        else:
+            kept.append(char)
+        index += step
+    found.extend("".join(kept) for _, kept, _ in stack[1:])
+    return found
 
 
 def _word_target(word: str) -> str | None:
@@ -162,6 +246,35 @@ def _word_target(word: str) -> str | None:
     if sep and _ASSIGNMENT_RE.fullmatch(name):
         return value or None
     return word
+
+
+def _word_targets(word: str) -> list[str]:
+    """Return the target of a word, then the files it names in upload syntax (§7.5.2)."""
+    target = _word_target(word)
+    targets = [] if target is None else [target]
+    match = _ATTACHED_RE.fullmatch(word) or (_UPLOAD_RE.fullmatch(target) if target else None)
+    if match is not None:
+        path = (match.group(1) or match.group(2)).split(";", 1)[0]
+        names = (name.strip(' "') for name in (path, *path.split(",")))
+        targets.extend(name for name in names if name not in ("", "-"))
+    return targets
+
+
+def _substituted_targets(command: str) -> list[str]:
+    """Return the raw targets inside the command substitutions of ``command`` (§7.5.2)."""
+    return [
+        target
+        for reading in _readings(command)
+        for inner in _substitutions(reading)
+        for word in _lex(inner)
+        for target in _word_targets(word)
+    ]
+
+
+def _command_targets(command: str) -> list[str]:
+    """Return every raw target of ``command``, in order."""
+    targets = [target for word in command_words(command) for target in _word_targets(word)]
+    return targets + _substituted_targets(command)
 
 
 def event_targets(payload: Mapping[str, Any]) -> tuple[str, ...]:
@@ -177,7 +290,8 @@ def event_targets(payload: Mapping[str, Any]) -> tuple[str, ...]:
     tuple[str, ...]
         The payload path (if any) followed by every non-option word of
         ``payload["command"]`` (for ``--opt=value`` / ``KEY=value`` only the
-        value), all normalized and de-duplicated in order.
+        value), the files named in upload syntax and the words of command
+        substitutions (``SPEC.md`` §7.5.2), all normalized and de-duplicated in order.
     """
     raw: list[str] = []
     path = payload_path(payload)
@@ -185,10 +299,7 @@ def event_targets(payload: Mapping[str, Any]) -> tuple[str, ...]:
         raw.append(path)
     command = payload.get("command")
     if isinstance(command, str):
-        for word in command_words(command):
-            target = _word_target(word)
-            if target is not None:
-                raw.append(target)
+        raw.extend(_command_targets(command))
         raw.extend(_literal_backslash_targets(command))
     return tuple(dict.fromkeys(normalize_target(target) for target in raw))
 
@@ -204,9 +315,7 @@ def _literal_backslash_targets(command: str) -> list[str]:
     for word in command.split():
         if "\\" not in word:
             continue
-        target = _word_target(word.strip("'\"();|&<>"))
-        if target is not None:
-            targets.append(target)
+        targets.extend(_word_targets(word.strip("'\"();|&<>")))
     return targets
 
 
@@ -452,7 +561,8 @@ def operand_words(payload: Mapping[str, Any]) -> tuple[str, ...]:
     Returns
     -------
     tuple[str, ...]
-        Raw operand values (``--opt=value`` / ``KEY=value`` contribute ``value``).
+        Raw operand values (``--opt=value`` / ``KEY=value`` contribute ``value``), files named
+        in upload syntax, and every word of a command substitution (``SPEC.md`` §7.5.2).
     """
     raw: list[str] = []
     path = payload_path(payload)
@@ -470,17 +580,15 @@ def operand_words(payload: Mapping[str, Any]) -> tuple[str, ...]:
             else:
                 expect_command, force_operand = True, False
             continue
-        target = _word_target(word)
         if expect_command and not force_operand:
             if _is_assignment(word):
-                if target is not None:
-                    raw.append(target)
+                raw.extend(_word_targets(word))
                 continue
             expect_command = False
             continue
         force_operand = False
-        if target is not None:
-            raw.append(target)
+        raw.extend(_word_targets(word))
+    raw.extend(_substituted_targets(command))
     return tuple(raw)
 
 
@@ -569,7 +677,7 @@ def excluded_targets(
         raw.append(path)
     command = payload.get("command")
     if isinstance(command, str):
-        raw.extend(t for t in map(_word_target, command_words(command)) if t is not None)
+        raw.extend(_command_targets(command))
     excluded: set[str] = set()
     kept: set[str] = set()
     for word in raw:

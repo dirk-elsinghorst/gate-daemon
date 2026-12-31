@@ -27,6 +27,7 @@ PRESET_LABELS = {"SECRET", "SENSITIVE_READ"}
 PRESET_TAGGERS = ["gate.sensitive-read", "gate.secret-files"]
 PRESET_RULES = [
     "gate.no-egress-after-sensitive-read",
+    "gate.no-secret-file-egress",
     "gate.no-pipe-to-shell",
     "gate.rm-git-dir",
     "gate.ask-force-push",

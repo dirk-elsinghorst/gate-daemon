@@ -83,9 +83,9 @@ checkout has them under `docs/`.
 | A command, flag, exit code or `GATE_*` variable | `docs/CLI.md` |
 | Writing or reading `gate.yaml`: storage, presets, labels, `require_origin`, CEL, probes, shadow | `docs/POLICY.md` |
 | Claude Code, Gemini CLI, MCP / agentgateway, AuthZEN, OpenTelemetry, OS service, Windows/WSL2 | `docs/INTEGRATIONS.md` |
-| Recipes for common tasks | [HOWTO.md (v0.3.4)](https://github.com/dirk-elsinghorst/gate-daemon/blob/v0.3.4/docs/HOWTO.md) |
-| Limits, data that leaves the machine, common questions | [FAQ.md (v0.3.4)](https://github.com/dirk-elsinghorst/gate-daemon/blob/v0.3.4/docs/FAQ.md) |
-| The exact behavioral contract | [SPEC.md (v0.3.4)](https://github.com/dirk-elsinghorst/gate-daemon/blob/v0.3.4/SPEC.md) |
+| Recipes for common tasks | [HOWTO.md (v0.3.5)](https://github.com/dirk-elsinghorst/gate-daemon/blob/v0.3.5/docs/HOWTO.md) |
+| Limits, data that leaves the machine, common questions | [FAQ.md (v0.3.5)](https://github.com/dirk-elsinghorst/gate-daemon/blob/v0.3.5/docs/FAQ.md) |
+| The exact behavioral contract | [SPEC.md (v0.3.5)](https://github.com/dirk-elsinghorst/gate-daemon/blob/v0.3.5/SPEC.md) |
 
 Without `./references/`, find the installed copies with:
 

@@ -1,6 +1,6 @@
 # FAQ
 
-Short answers about `gate-daemon` 0.3.4. For recipes see [HOWTO.md](HOWTO.md); for every option see
+Short answers about `gate-daemon` 0.3.5. For recipes see [HOWTO.md](HOWTO.md); for every option see
 [CLI.md](CLI.md).
 
 ## What GATE does
@@ -58,7 +58,7 @@ only add a check or a signature, never remove one. Recipes:
 
 ### Does the daemon use the Architect?
 
-No. In 0.3.4 it is a Python library that the AgentDojo benchmark uses. No endpoint or hook calls it, so
+No. In 0.3.5 it is a Python library that the AgentDojo benchmark uses. No endpoint or hook calls it, so
 there is no switch you are missing. The daemon validates an `architect:` block in `gate.yaml` but does
 nothing with it.
 
@@ -199,7 +199,7 @@ you can compare them with the last local line
 ([how](HOWTO.md#8-watch-decisions-and-handle-an-incident)). With `--chain-only` it also cannot detect
 a file that was rewritten completely, which is why signing exists.
 
-## What is not in 0.3.4
+## What is not in 0.3.5
 
 - **Scanning MCP tool results behind a gateway.** `/ext-authz` and the AuthZEN endpoint get the tool
   name and arguments only, no prompts and no results, so a gateway policy uses allowlists and limits

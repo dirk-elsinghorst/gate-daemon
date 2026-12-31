@@ -125,7 +125,7 @@ override a preset item, and local ids may not start with `gate.`.
 
 | Preset | Adds |
 |---|---|
-| `gate:default` | Labels `SECRET`, `SENSITIVE_READ`; taggers `gate.sensitive-read` and `gate.secret-files` (`.env`, `*.pem`, SSH keys, `credentials.json`, ...); rules `gate.no-egress-after-sensitive-read` (no `curl`/`wget`/`scp`/`WebFetch`/... after a secret was read), `gate.no-pipe-to-shell`, `gate.rm-git-dir`, `gate.ask-force-push` |
+| `gate:default` | Labels `SECRET`, `SENSITIVE_READ`; taggers `gate.sensitive-read` and `gate.secret-files` (`.env`, `*.pem`, SSH keys, `credentials.json`, ...); rules `gate.no-egress-after-sensitive-read`, `gate.no-secret-file-egress` (a shell network command that names a secret file, e.g. `curl -d @.env`) (no `curl`/`wget`/`scp`/`WebFetch`/... after a secret was read), `gate.no-pipe-to-shell`, `gate.rm-git-dir`, `gate.ask-force-push` |
 | `gate:strict` | Everything in `gate:default`, plus `gate.strict-bash-allowlist`: once the session holds `SECRET` or `SENSITIVE_READ`, every `Bash` command except plain `pytest`, `ruff`, `mypy`, `git status` and `git diff` (no chaining) needs approval |
 
 ## Labels and taggers
@@ -505,7 +505,7 @@ text. The sanitizer runs for Claude Code only, where a changed output is returne
 
 ## Architect retries
 
-The live daemon does not run the Architect: no endpoint or hook drafts a contract in 0.3.4. It only
+The live daemon does not run the Architect: no endpoint or hook drafts a contract in 0.3.5. It only
 validates this block. The settings matter to benchmarks and to Python code that calls
 `gate.architect` itself.
 

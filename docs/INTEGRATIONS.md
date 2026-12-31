@@ -235,7 +235,7 @@ Good to know:
 
 ### Not included yet
 
-| Agent | Why not in 0.3.4 |
+| Agent | Why not in 0.3.5 |
 |---|---|
 | GitHub Copilot CLI, VS Code | It has [`preToolUse` hooks](https://docs.github.com/en/copilot/reference/hooks-reference) with allow, deny and ask, but two spellings of the same event with different fields. Needs its own adapter and a live test |
 | Windsurf (Cascade) | Its [hooks](https://docs.windsurf.com/windsurf/cascade/hooks) block only through exit code `2`, not through a JSON reply, so `gate hook` does not fit as it is |

@@ -21,7 +21,7 @@ __all__ = [
     "writes_hooks",
 ]
 
-POLICY_VERSION: Final = "0.3.4"
+POLICY_VERSION: Final = "0.3.5"
 TEMPLATES: Final = ("coding", "coding-strict", "mcp-gateway")
 DEFAULT_TEMPLATE: Final = "coding"
 BUILD_DIRS: Final = ("build", "dist", "node_modules", "out", "target")
@@ -62,7 +62,7 @@ FOOTERS: Final = {
     "mcp-gateway": (
         "  # POLICY-ONLY rule for gateways that send bare names. To use it, delete the `#` in\n"
         "  # front of its lines and put in your own domain. More examples:\n"
-        "  # https://github.com/dirk-elsinghorst/gate-daemon/tree/v0.3.4/recipes/agentgateway\n"
+        "  # https://github.com/dirk-elsinghorst/gate-daemon/tree/v0.3.5/recipes/agentgateway\n"
         "  #- id: gateway-recipient-allowlist\n"
         "  #  decision: DENY\n"
         '  #  match: [{tool: "(?i).*(send|forward)[_-]?e?mail.*"}]\n'

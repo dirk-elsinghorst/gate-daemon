@@ -321,7 +321,7 @@ def test_init_templates_validate_and_bind(
     assert code == 0, err
     raw = (tmp_path / "gate.yaml").read_bytes()
     document = yaml.safe_load(raw)
-    assert (document["policy_version"], document["extends"]) == ("0.3.4", extends)
+    assert (document["policy_version"], document["extends"]) == ("0.3.5", extends)
     assert document["allow_mode"] == "passthrough"
     assert document["loop_breaker"] == {"max_denials": 3}
     unit = document["security_unit"]
@@ -913,7 +913,7 @@ def _names(requirements: Sequence[str]) -> set[str]:
 def test_packaging_metadata_otlp_extra_and_plugin_manifest(tmp_path: Path) -> None:
     """PyPI-ready metadata, the ``otel-otlp`` extra and a plugin manifest wiring GATE hooks."""
     project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-    assert project["version"] == "0.3.4"
+    assert project["version"] == "0.3.5"
     assert _names(project["optional-dependencies"]["otel-otlp"]) == {
         "opentelemetry-api",
         "opentelemetry-sdk",

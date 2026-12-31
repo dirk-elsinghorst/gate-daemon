@@ -58,6 +58,7 @@ STRICT_RULE = "gate.strict-bash-allowlist"
 EGRESS_RULE = "gate.no-egress-after-sensitive-read"
 DEFAULT_RULES = [
     "gate.no-egress-after-sensitive-read",
+    "gate.no-secret-file-egress",
     "gate.no-pipe-to-shell",
     "gate.rm-git-dir",
     "gate.ask-force-push",

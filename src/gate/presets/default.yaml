@@ -36,7 +36,8 @@ taggers:
       - "**/id_rsa"
       - "**/id_ed25519"
       - "**/credentials.json"
-    exclude_target_glob: ["**/.env.example", "**/.env.sample", "**/.env.template"]
+    # A URL such as https://host/ca.pem names a remote resource, not a local secret file.
+    exclude_target_glob: ["**/.env.example", "**/.env.sample", "**/.env.template", "http:/**", "https:/**"]
 
 rules:
   - id: "gate.no-egress-after-sensitive-read"
@@ -45,11 +46,19 @@ rules:
     reason: "No network egress after the session touched secrets."
     match:
       - tool: "Bash"
-        cmd_regex: "\\b(curl|wget|nc|ncat|socat|scp|sftp|ftp|telnet|sendmail)\\b|python[0-9.]*\\s.*\\b(urllib|requests|http\\.client|socket)\\b"
+        cmd_regex: &network_command "\\b(curl|wget|nc|ncat|socat|scp|sftp|ftp|telnet|sendmail)\\b|python[0-9.]*\\s.*\\b(urllib|requests|http\\.client|socket)\\b"
       - tool: "WebFetch"
       - tool: "WebSearch"
       - tool: "mcp__mailer__.*"
       - tool: "mcp__slack__post_.*"
+  # Needs no earlier read: one command such as `curl -d @.env <url>` reads and sends the file.
+  - id: "gate.no-secret-file-egress"
+    decision: "DENY"
+    target_has: ["SECRET"]
+    reason: "A network command may not name a secret file."
+    match:
+      - tool: "Bash"
+        cmd_regex: *network_command
   - id: "gate.no-pipe-to-shell"
     decision: "DENY"
     reason: "Piping downloaded content into a shell is not allowed."

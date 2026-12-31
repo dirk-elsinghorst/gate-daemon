@@ -1,6 +1,6 @@
 # How-to recipes
 
-Short, copy-pasteable recipes for `gate-daemon` 0.3.4. For the full reference see
+Short, copy-pasteable recipes for `gate-daemon` 0.3.5. For the full reference see
 [CLI.md](CLI.md), [POLICY.md](POLICY.md) and [INTEGRATIONS.md](INTEGRATIONS.md); for the "why",
 see the [FAQ](FAQ.md).
 
@@ -526,7 +526,7 @@ gate setup --yes --skill detected      # every agent found in your home director
 gate setup --yes --skill claude        # one agent
 ```
 
-For **Claude.ai** and **Cowork**, upload `gate-daemon-0.3.4-skill.zip` where that app manages skills.
+For **Claude.ai** and **Cowork**, upload `gate-daemon-0.3.5-skill.zip` where that app manages skills.
 Take it from the [GitHub release](https://github.com/dirk-elsinghorst/gate-daemon/releases), or build
 it:
 
@@ -644,7 +644,7 @@ There are two kinds of switches:
 **Defaults.** The templates `coding`, `coding-strict` and `mcp-gateway` and the
 [agentgateway recipe](../recipes/agentgateway/policy/gate.yaml) all have the same ones:
 
-| Feature | Key in `gate.yaml` | Default in all four | In the live daemon (0.3.4) | Uses the shared LLM provider |
+| Feature | Key in `gate.yaml` | Default in all four | In the live daemon (0.3.5) | Uses the shared LLM provider |
 |---|---|---|---|---|
 | Blind Critic | `security_unit.critic_enabled` | `false` | Yes | Yes |
 | Output sanitizer | `output_sanitizer.enabled` | `false` (not written) | Yes, Claude Code hooks only | Only `llm_strip`; not `http` or `command` |

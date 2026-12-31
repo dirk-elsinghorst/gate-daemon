@@ -7,7 +7,7 @@
 # BEFORE YOU USE IT: replace `corp\.example` (two places) with your domain and adjust the tool
 # names to those of your MCP server (`tools/list`, or audit.jsonl). A tool that no rule matches is
 # allowed; option 1 at the end turns that around. Then run `gate lock --config policy/gate.yaml`.
-policy_version: "0.3.4"
+policy_version: "0.3.5"
 allow_mode: passthrough
 extends: ["gate:default"]
 loop_breaker:

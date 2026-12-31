@@ -1,6 +1,6 @@
 # gate-daemon
 
-Runtime governance for autonomous AI agents (**GATE v2.0**) · `v0.3.4` · Apache-2.0
+Runtime governance for autonomous AI agents (**GATE v2.0**) · `v0.3.5` · Apache-2.0
 
 `gate-daemon` is a lightweight Policy Decision Point that sits beside your agent harness
 (Claude Code, Gemini CLI, Cursor, Codex CLI, Antigravity, an MCP gateway) and vetoes risky tool calls *before* they run. It

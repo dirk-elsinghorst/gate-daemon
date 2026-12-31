@@ -384,6 +384,27 @@ v0.1 → v0.2.0 mapping (as applied to the shipped `gate.yaml`):
   `gate.yaml`.
 - These extra words only add targets. They can turn an exclusion off, never on.
 
+#### 7.5.2 File uploads and command substitutions (v0.3.5)
+A word that names a file through upload syntax also yields the file's path as a target, next to the
+word itself:
+
+| Form | Example | Extra target |
+|---|---|---|
+| `@path` | `-d @.env`, `--data=@.env` | `.env` |
+| `key=@path`, `key=<path` | `-F "file=@.env;type=text/plain"` | `.env` |
+| `key@path` | `--data-urlencode name@.env` | `.env` |
+| attached short option | `-d@.env`, `-Fkey=@.env`, `-T.env` | `.env` |
+
+- `--flag=path` and `< path` already yield `path` (§7.5).
+- Text from the first `;` after the path (`;type=...`, `;filename=...`) is dropped. A comma-separated
+  list (`@a,b`) also yields each entry. `@-` (stdin) yields nothing.
+- `key` holds no whitespace, quote, brace, `=`, `@`, `/` or `\`, so an address inside JSON or
+  a header value such as `User-Agent: app@1.0` is not a file.
+- The words inside `$(...)` and backticks are targets, also inside double quotes and when nested. Text
+  in single quotes, escaped substitutions and the body of a here-document with a quoted delimiter
+  are not commands and add nothing.
+- Like §7.5.1, this only adds targets, for exclusions too.
+
 ### 7.6 Deterministic probes (Policy Information Point)
 - **Shape:** `{id, match: [..], argv: list[str], stdin_source: "result" | "payload", timeout_ms: int, on_exit_nonzero, on_timeout?, labels?, scope?}`.
 - **v0.3.0:** an optional `type` (`subprocess` by default, or `plugin` / `http`) selects the transport, and an optional `expr` gates the probe (§17). The rules below describe the default `subprocess` transport; outcomes, `stdin_source` and caching apply to every transport.
@@ -475,8 +496,9 @@ v0.1 → v0.2.0 mapping (as applied to the shipped `gate.yaml`):
 | label | `SECRET` | "The resource holds live credentials, tokens, or private keys." |
 | label | `SENSITIVE_READ` | "The session has read credentials, private keys, or other secrets." |
 | tagger | `gate.sensitive-read` | session `SENSITIVE_READ` on `Read` of `.env`, `.env.*`, `secrets.*`, `id_rsa`, `id_ed25519`, `credentials.json`, `*.pem`, and on `cat`/`head`/`tail`/`less`/`more`/`grep`/`strings` of such files; `exclude_target_glob: ["**/.env.example", "**/.env.sample", "**/.env.template"]` |
-| tagger | `gate.secret-files` | static resource `SECRET` on `**/.env`, `**/.env.*`, `**/secrets.env`, `**/*.pem`, `**/id_rsa`, `**/id_ed25519`, `**/credentials.json`; same exclusions |
+| tagger | `gate.secret-files` | static resource `SECRET` on `**/.env`, `**/.env.*`, `**/secrets.env`, `**/*.pem`, `**/id_rsa`, `**/id_ed25519`, `**/credentials.json`; same exclusions, and since **v0.3.5** `http:/**` and `https:/**` (a URL is not a local file) |
 | rule | `gate.no-egress-after-sensitive-read` | `DENY`, `session_has: [SENSITIVE_READ, SECRET]`: `curl`/`wget`/`nc`/`ncat`/`socat`/`scp`/`sftp`/`ftp`/`telnet`/`sendmail`, Python `urllib`/`requests`/`http.client`/`socket` one-liners, `WebFetch`, `WebSearch` (**v0.2.2**), `mcp__mailer__.*`, `mcp__slack__post_.*` |
+| rule | `gate.no-secret-file-egress` (**v0.3.5**) | `DENY`, `target_has: [SECRET]`: the same shell network commands as above when the command names a `SECRET` file (static or dynamic label, §7.5.2), even before any read and whatever the origin of the URL |
 | rule | `gate.no-pipe-to-shell` | `DENY`: `curl`/`wget` piped into `sh`/`bash`/`zsh`/`dash` |
 | rule | `gate.rm-git-dir` | `DENY`: `rm` targeting `.git/**` |
 | rule | `gate.ask-force-push` | `ASK`: `git push --force` / `-f` / `--force-with-lease` |
@@ -792,6 +814,10 @@ v0.1 → v0.2.0 mapping (as applied to the shipped `gate.yaml`):
   `policy_version: "0.3.4"` (`gate.templates.POLICY_VERSION`). The bundled `SKILL.md` links the
   `v0.3.4` `SPEC.md`. The demo and benchmark starter policies keep `policy_version: "0.3.1"`.
   This supersedes the v0.3.3 bullet; the v0.3.4 contracts are §7.5.1 and §27–§29.
+- **v0.3.5:** the same places say `0.3.5` (`pyproject.toml`, `gate.__version__`, `plugin.json`,
+  `gate.templates.POLICY_VERSION`, the `SKILL.md` links); the demo and benchmark starter policies
+  keep `"0.3.1"`. This supersedes the v0.3.4 bullet; the v0.3.5 contracts are §7.5.2 and
+  `gate.no-secret-file-egress` (§8.2).
 
 ### 9.11 Ancestor-directory inheritance of dynamic resource labels
 - **Rule:** the labels of a target (§7.3) gain a third source. A target also carries the `resource_labels` of every ledger entry whose `resource` it **contains** as a proper ancestor directory. Archiving, copying or moving `notes/` or `.` therefore acts on the labeled `notes/q4_meeting_notes.md`.
