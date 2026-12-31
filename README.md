@@ -1,9 +1,9 @@
 # gate-daemon
 
-Runtime governance for autonomous AI agents (**GATE v2.0**) · `v0.3.3` · Apache-2.0
+Runtime governance for autonomous AI agents (**GATE v2.0**) · `v0.3.4` · Apache-2.0
 
 `gate-daemon` is a lightweight Policy Decision Point that sits beside your agent harness
-(Claude Code, Gemini CLI, an MCP gateway) and vetoes risky tool calls *before* they run. It
+(Claude Code, Gemini CLI, Cursor, Codex CLI, Antigravity, an MCP gateway) and vetoes risky tool calls *before* they run. It
 asks **where each argument came from**, not just which tool is called. A `curl` to a URL you
 typed goes through. The same `curl` to a URL planted in a file the agent read is denied, in
 under 2 ms, with no API key and no LLM call. Every decision lands in a signed, hash-chained
@@ -28,7 +28,7 @@ cd your-repo && gate init     # starter gate.yaml + merges hooks into .claude/se
 gate up --shadow              # background daemon; decisions are audited, nothing is blocked yet
 ```
 
-Work as usual for a while, then review what *would* have been blocked and switch to enforcing:
+`gate setup` is the guided version: it previews every change, and `gate setup --inspect --json` is read-only for agents. Work as usual for a while, then review what *would* have been blocked and switch to enforcing:
 
 ```bash
 gate audit --shadow-report audit.jsonl
@@ -64,10 +64,10 @@ describe. Zero-key Wave 1 is the default.
 | **Opt-in `ASK` resolver** | Off by default. Two prompt-aware views (targets only; arguments only) must both answer `ALLOW` to settle a Wave 1 `ASK`; any `DENY` denies, anything else keeps the `ASK`. It never sees tool output, never overrides `DENY`, a frozen session, `SECRET` / `PII` or a `require_human` rule, and assumes a human-typed prompt. |
 | **Opt-in output sanitizer** | Off by default. Reviews untrusted tool output before the agent sees it and strips injected instructions (`llm_strip`, or your own `http` / `command` plugin), anchored on the user's request. It fails safe to the raw, still-untrusted output, never clears taint, and audits metadata only. Defense in depth: Wave 1 stays the floor. |
 | **Taint & content probes** | Session and resource labels (`session_has`, `target_has`) with directory inheritance. Fail-closed, cached, timeout-bounded probes over `subprocess` (stdin only, `shell=False`), in-process `plugin` and read-only `http` (behind an SSRF guard). An unknown data source taints the session as soon as a secret shows up in its output. |
-| **Tamper resistance** | Built-in self-protection of `.claude/`, `gate.yaml`, `.gate.lock` and `src/gate/`. A SHA-256 Policy Lock (a tampered policy means lockdown: everything denied), read-only snapshots with `gate restore`, opaque denials the agent cannot probe, and a Loop Breaker that freezes a session after repeated denials. |
-| **Verifiable audit** | Metadata-only in-toto receipts with keyed HMAC digests and a `seq` / `prev_digest` hash chain. One command (`gate audit enable`) turns on Ed25519 DSSE signing; `gate verify-audit` reports tampered, deleted, reordered or spliced lines. Optional OpenTelemetry spans over OTLP. |
-| **Safe rollout & operations** | `gate explain` (offline dry run) → `gate up --shadow` → `gate audit --shadow-report` → enforce. Background daemon with `gate up` / `status` / `reload` / `down`, an always-on systemd or launchd service, and a non-destructive, idempotent `gate init` with templates. |
-| **Integrations** | Claude Code hooks (project, `--global`, enterprise `--managed`, cloud), Gemini CLI hooks, MCP via agentgateway `extAuthz` (Docker Compose recipe), AuthZEN 1.0 with COAZ-MCP shapes, and the optional Blind Critic with `claude`, `openai`, `gemini`, `grok`, `ollama` or `custom` providers (keys in the OS keyring only). |
+| **Tamper resistance** | Built-in self-protection of `.claude/`, `gate.yaml`, `.gate.lock` and `src/gate/`. A SHA-256 Policy Lock (a tampered policy means lockdown: everything denied), read-only snapshots with `gate restore`, opaque denials the agent cannot probe, and a Loop Breaker that freezes a session after repeated denials. An audited kill switch for humans (`gate stop`, `gate resume`, `gate session unfreeze`) that survives restarts. |
+| **Verifiable audit** | Metadata-only in-toto receipts with keyed HMAC digests and a `seq` / `prev_digest` hash chain. One command (`gate audit enable`) turns on Ed25519 DSSE signing; `gate verify-audit` reports tampered, deleted, reordered or spliced lines (`--chain-only` for unsigned logs). Optional metadata-only OpenTelemetry traces, metrics and logs over OTLP, with a local Grafana dashboard (`gate telemetry`). |
+| **Safe rollout & operations** | `gate explain` (offline dry run) → `gate up --shadow` → `gate audit --shadow-report` → enforce. Background daemon with `gate up` / `status` / `reload` / `down`, an always-on systemd or launchd service, a non-destructive, idempotent `gate init` with templates, and the state-aware `gate setup`, which keeps your `gate.yaml` comments and can install the agent skill globally. |
+| **Integrations** | Claude Code hooks (project, `--global`, enterprise `--managed`, cloud), Gemini CLI hooks, `gate init --client cursor\|codex\|antigravity` ([what each enforces and what was tested live](docs/INTEGRATIONS.md#cursor-codex-cli-and-antigravity)), MCP via agentgateway `extAuthz` (Docker Compose recipe), AuthZEN 1.0 with COAZ-MCP shapes, and the optional Blind Critic with `claude`, `openai`, `gemini`, `grok`, `ollama` or `custom` providers (keys in the OS keyring only). |
 
 ## Benchmarks
 
@@ -118,16 +118,17 @@ lockdown → `gate restore` loop.
 
 | Doc | Contents |
 |---|---|
+| [`docs/HOWTO.md`](docs/HOWTO.md) | Twelve copy-pasteable recipes: rollout, several agents, teams, secrets, CEL limits, probes, origins, MCP, critic, observability, recovery |
+| [`docs/FAQ.md`](docs/FAQ.md) | How GATE differs from a blocklist, what leaves your machine, limits, what is not included |
 | [`docs/CLI.md`](docs/CLI.md) | Every command, flag, exit code and environment variable |
 | [`docs/POLICY.md`](docs/POLICY.md) | Writing `gate.yaml`: safe storage, presets, labels, `require_origin`, CEL, probes, shadow rollout |
-| [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) | Claude Code (local, global, managed, cloud), Gemini CLI, MCP and self-hosted cloud, AuthZEN, OpenTelemetry, OS service |
+| [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) | Claude Code (local, global, managed, cloud), Gemini CLI, Cursor, Codex, Antigravity, MCP and self-hosted cloud, AuthZEN, OpenTelemetry, OS service |
 | [`skills/gate-daemon/SKILL.md`](skills/gate-daemon/SKILL.md) | Agent skill: lets coding agents inspect and explain GATE, never weaken it ([install](docs/INTEGRATIONS.md#agent-skill)) |
 | [`SPEC.md`](SPEC.md) | The full behavioral contract |
 | [`CHANGELOG.md`](CHANGELOG.md) | What changed in each release |
 
-The three guides and the skill also ship inside the wheel, matching your installed version:
+CLI, POLICY, INTEGRATIONS and the skill also ship in the wheel, matching your installed version:
 `python -c "from gate.bundled_docs import bundled_path; print(bundled_path('docs/CLI.md'))"`.
-
 Background and the GATE framework: <https://www.gate-framework.org>
 
 ## Development
@@ -143,7 +144,6 @@ ruff check . && ruff format --check .
 
 Apache License 2.0. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE). Issues and feature
 requests: <https://github.com/dirk-elsinghorst/gate-daemon/issues>.
-
 Provided **as-is** under the Apache-2.0 license with no warranty. `gate-daemon` is a
 defense-in-depth policy layer and does not guarantee prevention of all prompt injections, data
 leaks, or regulatory compliance; pair it with OS sandboxing and least-privilege credentials. See

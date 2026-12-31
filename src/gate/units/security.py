@@ -46,6 +46,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict
 
 from gate import credentials, providers
+from gate.control_plane import touches_control_plane
 from gate.credentials import KeyStore
 from gate.identity import (
     ACTION,
@@ -380,6 +381,8 @@ class SecurityGateUnit(GateUnit):
         ``plugin`` probes consulted before the ``gate.probes`` entry points (``SPEC.md`` §17.1).
     probe_http_client : httpx.Client or None
         Client for ``http`` probes; a short-lived one is created per call when ``None``.
+    protected_globs : Sequence[str]
+        More paths that self-protection covers; each transport names its own hook files.
     """
 
     def __init__(
@@ -394,6 +397,7 @@ class SecurityGateUnit(GateUnit):
         retry_sleep: providers.Sleep | None = None,
         probe_plugins: Mapping[str, ProbePlugin] | None = None,
         probe_http_client: httpx.Client | None = None,
+        protected_globs: Sequence[str] = (),
     ) -> None:
         self.name = "security-gate"
         self.context_mode = "BLIND"
@@ -407,6 +411,7 @@ class SecurityGateUnit(GateUnit):
         self._policies: dict[str, SecurityPolicy] = {}
         self._probes = ProbeRunner(plugins=probe_plugins, http_client=probe_http_client)
         self._contracts: dict[str, _FrozenContract] = {}
+        self._protected = tuple(compile_glob(glob) for glob in protected_globs)
 
     def bind(self, session_id: str, config: Mapping[str, Any]) -> None:
         """Validate ``config`` and bind it as the session's security policy.
@@ -445,6 +450,14 @@ class SecurityGateUnit(GateUnit):
         path = payload_path(event.payload)
         targets = event_targets(event.payload)
 
+        # Always on: ``self_protect`` covers the policy, not the kill switch (SPEC.md §29.2).
+        if touches_control_plane(event.action, event.payload):
+            return self._verdict(
+                "DENY",
+                "deterministic",
+                "Built-in self-protection: agents may not touch the admin control plane.",
+                SELF_PROTECT_RULE,
+            )
         if policy.self_protect and event.action not in READ_ONLY_TOOLS:
             if any(glob_matches(SELF_PROTECT_GLOBS, target) for target in targets):
                 return self._verdict(
@@ -452,6 +465,13 @@ class SecurityGateUnit(GateUnit):
                     "deterministic",
                     "Built-in self-protection: agents may not modify .claude/, gate.yaml, "
                     "or src/gate/.",
+                    SELF_PROTECT_RULE,
+                )
+            if any(glob_matches(self._protected, target) for target in targets):
+                return self._verdict(
+                    "DENY",
+                    "deterministic",
+                    "Built-in self-protection: agents may not modify a hook configuration.",
                     SELF_PROTECT_RULE,
                 )
 

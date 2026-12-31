@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
 import sys
@@ -9,7 +10,28 @@ import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
-__all__ = ["atomic_write", "readonly_hint"]
+__all__ = ["atomic_write", "file_digest", "readonly_hint"]
+
+
+def file_digest(path: Path) -> str:
+    """Return the SHA-256 of a config file.
+
+    Parameters
+    ----------
+    path : Path
+        File to hash.
+
+    Returns
+    -------
+    str
+        64 hex digits, ``"none"`` if the file does not exist, or ``"unreadable"``.
+    """
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except FileNotFoundError:
+        return "none"
+    except OSError:
+        return "unreadable"
 
 
 def _discard(tmp: str) -> None:

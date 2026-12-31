@@ -30,10 +30,11 @@ from typing import Any, Final
 import httpx
 import yaml
 
+from gate.adapters.harness import HOOK_CONFIG_GLOBS
 from gate.audit import AuditConfig
 from gate.identity import INDIRECT_SOURCE, INDIRECT_SOURCE_DESCRIPTION
 from gate.main import parse_config
-from gate.models import GateEvent, GateVerdict, ProvenanceEntry
+from gate.models import GateEvent, GateVerdict, ProvenanceEntry, SystemMetadata
 from gate.scheduler import Scheduler, _identity_context
 from gate.telemetry import TelemetryConfig
 from gate.units.security import (
@@ -93,7 +94,7 @@ class _OfflineSecurityGateUnit(SecurityGateUnit):
     """``SecurityGateUnit`` whose Wave 2 never runs (``gate explain`` is offline)."""
 
     def __init__(self, *, policy_version: str, critic_enabled: bool) -> None:
-        super().__init__(policy_version=policy_version)
+        super().__init__(policy_version=policy_version, protected_globs=HOOK_CONFIG_GLOBS)
         self._critic_on = critic_enabled
 
     async def check_critic(self, event: GateEvent) -> GateVerdict:
@@ -398,6 +399,9 @@ def effective_policy(config: Mapping[str, Any], policy: SecurityPolicy) -> dict[
         "audit": AuditConfig.from_config(config.get("audit")).model_dump(mode="json"),
         "telemetry": TelemetryConfig.from_config(config.get("telemetry")).model_dump(mode="json"),
     }
+    system = SystemMetadata.from_config(config.get("system"))
+    if system is not None:
+        document["system"] = system.model_dump(exclude_none=True)
     normalized: dict[str, Any] = json.loads(json.dumps(document, default=str))
     return normalized
 
@@ -476,8 +480,12 @@ def _ranked(counter: Counter[Any]) -> list[tuple[Any, int]]:
 def _decision_records(
     records: Sequence[tuple[Mapping[str, Any], bool]],
 ) -> list[tuple[Mapping[str, Any], bool]]:
-    """Drop ``output_sanitizer`` review lines, which carry no decision (``SPEC.md`` §26.7)."""
-    return [(p, signed) for p, signed in records if "output_sanitizer" not in p]
+    """Drop sanitizer reviews (§26.7) and human control receipts (§29.5): no decision."""
+    return [
+        (p, signed)
+        for p, signed in records
+        if "output_sanitizer" not in p and "human_control" not in p
+    ]
 
 
 def audit_summary(records: Sequence[tuple[Mapping[str, Any], bool]]) -> dict[str, Any]:

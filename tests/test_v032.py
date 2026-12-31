@@ -61,10 +61,10 @@ BUNDLED = {
     "skills/gate-daemon/SKILL.md": "gate/_bundled/skills/gate-daemon/SKILL.md",
 }
 HELP_GROUPS = {
-    "Start:": ("demo", "init", "config"),
-    "Daemon:": ("up", "down", "status", "reload"),
+    "Start:": ("demo", "setup", "init", "config"),
+    "Daemon:": ("up", "down", "status", "reload", "stop", "resume", "session", "hook"),
     "Policy & Audit:": ("lock", "restore", "policy", "audit", "audit-keygen", "verify-audit"),
-    "Inspect:": ("check", "explain", "trace"),
+    "Inspect:": ("check", "explain", "trace", "telemetry"),
 }
 
 

@@ -20,7 +20,7 @@ unchanged. gate-daemon listens on loopback only; just the MCP port `3000` is pub
 
 ```bash
 cd recipes/agentgateway
-gate init --template mcp-gateway --dir ./policy     # policy/gate.yaml (no hooks file)
+# First edit policy/gate.yaml: your domain, your tool names.
 gate lock --config policy/gate.yaml                 # policy/.gate.lock, checked at startup
 chmod 444 policy/gate.yaml policy/.gate.lock
 docker compose up -d
@@ -35,13 +35,38 @@ docker compose up -d
 - To deploy it publicly (Fly.io, Railway, a VPS) for Claude, ChatGPT, Gemini or Grok web apps,
   see [`docs/INTEGRATIONS.md`](../../docs/INTEGRATIONS.md#self-hosted-cloud-mcp-for-web-apps).
 
+## The policy
+
+[`policy/gate.yaml`](policy/gate.yaml) works on the arguments alone, because agentgateway sends
+neither the user's prompt nor the tool results. Until you edit it, `corp.example` is the only allowed
+domain.
+
+| Rule | Refuses |
+|---|---|
+| `gateway-recipient-allowlist` | Email to anyone outside your domain, in `to`, `cc` or `bcc` |
+| `gateway-url-allowlist` | `fetch` tools that leave your domain |
+| `gateway-amount-ceiling` | `issue_refund` / `send_money` above `amount_cents: 50000` |
+| `gateway-destructive-tools` | Tool names with delete, remove, destroy, drop or purge |
+
+- **Names.** agentgateway sends the bare name (`send_email`), also with several targets. The rules
+  match `mcp__<server>__send_email` as well.
+- **Other tools are allowed.** Option 1 in the file turns that around: only the tools you list pass.
+- **Origin rules are off.** Without prompts, `require_origin` refuses everything. Option 2 is for an
+  orchestrator that sends the prompts to gate-daemon itself.
+
+Try a change without starting anything:
+
+```bash
+gate explain --policy policy/gate.yaml --tool send_email --payload '{"to": "eve@evil.example"}'
+```
+
 ## Run it without containers
 
 1. Start gate-daemon with your policy (it listens on `127.0.0.1:8000`):
 
    ```bash
    uv tool install gate-daemon
-   gate up --policy policy/gate.yaml
+   gate up --policy recipes/agentgateway/policy/gate.yaml
    ```
 
 2. Start an MCP server with Streamable HTTP on `http://127.0.0.1:3001/mcp`, or change
@@ -71,7 +96,7 @@ agentgateway sends, for each `tools/call`:
 - `ASK` fails closed: a gateway has no human-approval step.
 - The `403` body is always `{"error": "Action blocked by GATE security policy."}`. The full verdict
   is in gate-daemon's `audit.jsonl` and log.
-- Each MCP session is its own gate-daemon session, so taint labels and the Loop Breaker follow
+- Each MCP session is its own gate-daemon session, so the Loop Breaker follows
   one conversation. The body carries `default(mcp.sessionId, "")`; when that is empty,
   gate-daemon uses the forwarded `mcp-session-id` header. Requests with neither share the
   `ext-authz:default` session.
@@ -83,9 +108,12 @@ agentgateway sends, for each `tools/call`:
 ## Check it without an MCP client
 
 ```bash
-curl -si http://127.0.0.1:8000/ext-authz \
-  -H 'Content-Type: application/json' \
-  -d '{"tool_name": "list_files", "arguments": {}, "session_id": "demo"}'
+curl -si http://127.0.0.1:8000/ext-authz -H 'Content-Type: application/json' -d '{"tool_name": "send_email", "arguments": {"to": "bob@corp.example"}, "session_id": "demo"}'   # -> 200 ALLOW
+curl -si http://127.0.0.1:8000/ext-authz -H 'Content-Type: application/json' -d '{"tool_name": "send_email", "arguments": {"to": "eve@evil.example"}, "session_id": "demo"}'   # -> 403 DENY (gateway-recipient-allowlist)
+curl -si http://127.0.0.1:8000/ext-authz -H 'Content-Type: application/json' -d '{"tool_name": "delete_user", "arguments": {"id": 7}, "session_id": "demo"}'   # -> 403 DENY (gateway-destructive-tools)
 ```
+
+With Docker Compose, port `8000` is not published: call your MCP client's tools on port `3000`
+instead.
 
 See `SPEC.md` §18.2 for the full request and response contract.

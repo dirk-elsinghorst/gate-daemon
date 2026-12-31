@@ -33,6 +33,7 @@ __all__ = [
     "DETACHED_PROCESS",
     "LAUNCHD_LABEL",
     "LOG_FILE",
+    "SERVING_FILE",
     "STATE_FILE",
     "SYSTEMD_UNIT",
     "PopenSpawner",
@@ -44,16 +45,21 @@ __all__ = [
     "launchd_plist",
     "launchd_plist_path",
     "read_state",
+    "remove_serving",
     "remove_state",
+    "restart_command",
     "run_command",
     "service_env",
     "systemd_unit",
     "systemd_unit_path",
     "windows_process_alive",
+    "write_serving",
     "write_state",
 ]
 
 STATE_FILE: Final = "gate-daemon.json"
+#: Written by the daemon itself, however it was started (``SPEC.md`` §22.4).
+SERVING_FILE: Final = "serving.json"
 LOG_FILE: Final = "gate-daemon.log"
 SYSTEMD_UNIT: Final = "gate-daemon.service"
 LAUNCHD_LABEL: Final = "org.gate-framework.gate-daemon"
@@ -510,6 +516,79 @@ def launchd_plist(policy: Path, host: str, port: int, shadow: bool, log_path: Pa
     return plistlib.dumps(document)
 
 
+def restart_command(platform: str) -> list[str]:
+    """Return the command that restarts the installed OS service.
+
+    Parameters
+    ----------
+    platform : str
+        ``linux`` or ``darwin``.
+
+    Returns
+    -------
+    list[str]
+        A ``systemctl`` or ``launchctl`` command line.
+    """
+    if platform == "linux":
+        return ["systemctl", "--user", "restart", SYSTEMD_UNIT]
+    uid = getattr(os, "getuid", lambda: 0)()  # absent on Windows, where launchd is only tested
+    return ["launchctl", "kickstart", "-k", f"gui/{uid}/{LAUNCHD_LABEL}"]
+
+
+def write_serving(
+    run_dir: Path, *, host: str, port: int, policy: Path, shadow: bool, digests: Mapping[str, str]
+) -> None:
+    """Record what this process serves (metadata only); called by the daemon itself.
+
+    Parameters
+    ----------
+    run_dir : Path
+        ``<config_dir>/run``.
+    host : str
+        Bind address.
+    port : int
+        Bind port.
+    policy : Path
+        Absolute policy path.
+    shadow : bool
+        Shadow flag.
+    digests : Mapping[str, str]
+        ``policy_sha256`` and ``telemetry_sha256`` of the files as loaded.
+
+    Raises
+    ------
+    OSError
+        If the file cannot be written.
+    """
+    record: dict[str, Any] = {
+        "pid": os.getpid(),
+        "host": host,
+        "port": port,
+        "url": daemon_url(host, port),
+        "policy": str(policy),
+        "shadow": shadow,
+        **digests,
+    }
+    atomic_write(run_dir / SERVING_FILE, json.dumps(record, indent=2) + "\n", 0o600)
+
+
+def remove_serving(run_dir: Path) -> None:
+    """Delete this process's own record; a newer daemon's is left alone.
+
+    Parameters
+    ----------
+    run_dir : Path
+        ``<config_dir>/run``.
+    """
+    record = read_state(run_dir, SERVING_FILE)
+    if record is None or record["pid"] != os.getpid():
+        return
+    try:
+        (run_dir / SERVING_FILE).unlink(missing_ok=True)
+    except OSError:  # e.g. held open on Windows; a dead pid is ignored
+        return
+
+
 def daemon_url(host: str, port: int) -> str:
     """Return the daemon base URL (IPv6 hosts are bracketed).
 
@@ -529,13 +608,15 @@ def daemon_url(host: str, port: int) -> str:
     return f"http://{shown}:{port}"
 
 
-def read_state(run_dir: Path) -> dict[str, Any] | None:
+def read_state(run_dir: Path, file: str = STATE_FILE) -> dict[str, Any] | None:
     """Read the run state, or ``None`` if absent or unreadable.
 
     Parameters
     ----------
     run_dir : Path
         ``<config_dir>/run``.
+    file : str
+        ``STATE_FILE`` or ``SERVING_FILE``.
 
     Returns
     -------
@@ -543,7 +624,7 @@ def read_state(run_dir: Path) -> dict[str, Any] | None:
         The recorded state (with an integer ``pid``).
     """
     try:
-        state = json.loads((run_dir / STATE_FILE).read_text(encoding="utf-8"))
+        state = json.loads((run_dir / file).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(state, dict) or not isinstance(state.get("pid"), int):
@@ -552,7 +633,14 @@ def read_state(run_dir: Path) -> dict[str, Any] | None:
 
 
 def write_state(
-    run_dir: Path, *, pid: int, host: str, port: int, policy: Path, shadow: bool
+    run_dir: Path,
+    *,
+    pid: int,
+    host: str,
+    port: int,
+    policy: Path,
+    shadow: bool,
+    digests: Mapping[str, str],
 ) -> dict[str, Any]:
     """Write the run state (metadata only).
 
@@ -570,6 +658,8 @@ def write_state(
         Absolute policy path.
     shadow : bool
         Shadow flag.
+    digests : Mapping[str, str]
+        ``policy_sha256`` and ``telemetry_sha256`` of the files the daemon was started on.
 
     Returns
     -------
@@ -585,6 +675,7 @@ def write_state(
         "shadow": shadow,
         "log": str(run_dir / LOG_FILE),
         "started_at": datetime.now(UTC).isoformat(),
+        **digests,
     }
     atomic_write(run_dir / STATE_FILE, json.dumps(state, indent=2) + "\n", 0o600)
     return state

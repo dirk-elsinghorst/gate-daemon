@@ -24,6 +24,9 @@ from typing import Any, Final
 PATH_KEYS: Final = ("file_path", "path", "notebook_path")
 _OPERATOR_CHARS: Final = frozenset("();<>|&")
 _REDIRECT_CHARS: Final = frozenset("<>")
+_WORD_BREAKS: Final = frozenset(" \t\n;&|()<>")
+#: Expansions, here-documents and compound commands whose quoting ``command_words`` cannot follow.
+_UNPARSED: Final = re.compile(r"\$['({\[]|`|<<|\[\[|\(\(")
 _ASSIGNMENT_RE: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # Raw words containing shell expansion syntax can never be excluded (SPEC §8.1).
 _EXPANSION_CHARS: Final = frozenset("$`{}[]*?~\\")
@@ -70,13 +73,83 @@ def normalize_target(target: str) -> str:
     return posixpath.normpath(target.replace("\\", "/"))
 
 
-def _command_words(command: str) -> list[str]:
+def _strip_comments(command: str) -> tuple[str, str]:
+    r"""Remove shell comments; also return the text before the last one (``""`` if none).
+
+    As in a POSIX shell, an unquoted ``#`` starts a comment only at the start of a word, and the
+    comment ends before the next newline. Only a blank, a newline or an operator ends a word:
+    ``\r`` and other Unicode spaces do not.
+    """
+    kept: list[str] = []
+    last = 0
+    quote = ""
+    word_start = True
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if char == "\\" and quote != "'":
+            escaped = command[index : index + 2]
+            kept.append(escaped)
+            index += 2
+            if escaped != "\\\n":  # a line continuation leaves the word state as it was
+                word_start = False
+            continue
+        if char == "#" and not quote and word_start:
+            last = index
+            end = command.find("\n", index)
+            if end < 0:
+                break
+            index = end
+            continue
+        if quote:
+            quote = "" if char == quote else quote
+        elif char in "'\"":
+            quote = char
+        kept.append(char)
+        word_start = not quote and char in _WORD_BREAKS
+        index += 1
+    return "".join(kept), command[:last]
+
+
+def _lex(command: str) -> list[str]:
     lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
+    lexer.commenters = ""  # shlex would treat a ``#`` inside a word as a comment, too
     try:
         return list(lexer)
     except ValueError:
         return command.split()
+
+
+def command_words(command: str) -> list[str]:
+    """Split a shell command into words and operators, leaving out comments (``SPEC.md`` §7.5.1).
+
+    Where this reading could differ from a shell's, the words of the other reading follow after
+    a ``;``: the text with its comments, after a construct such as ``$(...)`` that is not parsed
+    here, and the text with its line continuations joined. More words only widen matches.
+
+    Parameters
+    ----------
+    command : str
+        Shell command text.
+
+    Returns
+    -------
+    list[str]
+        Words with quotes resolved, and operator tokens.
+    """
+    readings: list[str] = []
+    for text in dict.fromkeys((command, command.replace("\\\n", ""))):
+        stripped, before = _strip_comments(text)
+        readings.append(stripped)
+        if _UNPARSED.search(before):
+            readings.append(text)
+    words: list[str] = []
+    for reading in dict.fromkeys(readings):
+        if words:
+            words.append(";")
+        words.extend(_lex(reading))
+    return words
 
 
 def _word_target(word: str) -> str | None:
@@ -112,7 +185,7 @@ def event_targets(payload: Mapping[str, Any]) -> tuple[str, ...]:
         raw.append(path)
     command = payload.get("command")
     if isinstance(command, str):
-        for word in _command_words(command):
+        for word in command_words(command):
             target = _word_target(word)
             if target is not None:
                 raw.append(target)
@@ -390,7 +463,7 @@ def operand_words(payload: Mapping[str, Any]) -> tuple[str, ...]:
         return tuple(raw)
     expect_command = True
     force_operand = False
-    for word in _command_words(command):
+    for word in command_words(command):
         if _is_operator(word):
             if any(char in _REDIRECT_CHARS for char in word):
                 force_operand = True
@@ -496,7 +569,7 @@ def excluded_targets(
         raw.append(path)
     command = payload.get("command")
     if isinstance(command, str):
-        raw.extend(t for t in map(_word_target, _command_words(command)) if t is not None)
+        raw.extend(t for t in map(_word_target, command_words(command)) if t is not None)
     excluded: set[str] = set()
     kept: set[str] = set()
     for word in raw:

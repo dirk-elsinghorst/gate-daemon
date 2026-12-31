@@ -12,17 +12,26 @@ optional ``ask_resolver:`` block enables the opt-in two-view ``ASK`` resolver (`
 ``GATE_AUDIT_HMAC_KEY`` keys the audit digests and the live trace's session hashes.
 ``GATE_SHADOW_MODE=1`` (or ``create_app(shadow=True)``) enables operator-only shadow mode
 (``SPEC.md`` §21.1); it can never be set from ``gate.yaml``.
+``<config_dir>/telemetry.json`` (written by ``gate telemetry``, outside the Policy Lock) and the
+standard ``OTEL_*`` variables say where telemetry goes (``SPEC.md`` §27).
+While the app serves, ``<config_dir>/run/admin.token`` authenticates the ``/admin`` routes that stop
+and resume agents (``SPEC.md`` §29).
 In lockdown the policy file is never parsed; only ``GATE_AUDIT_SIGN=1`` and
 ``GATE_OTEL_ENABLED=1`` (trusted process environment) can then enable signing or spans.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
-from collections.abc import Mapping
+import socket
+import sys
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Final
 
@@ -30,19 +39,36 @@ import httpx
 import yaml
 from fastapi import FastAPI
 
-from gate import __version__
+from gate import __version__, admin_token
+from gate.adapters.admin import AdminToken, create_admin_router
+from gate.adapters.antigravity import create_antigravity_router
 from gate.adapters.authzen import create_authzen_router
 from gate.adapters.claude import ALLOW_MODES, AllowMode, create_claude_router
+from gate.adapters.codex import create_codex_router
+from gate.adapters.cursor import create_cursor_router
 from gate.adapters.ext_authz import create_ext_authz_router
 from gate.adapters.gemini import create_gemini_router
+from gate.adapters.harness import HOOK_CONFIG_GLOBS
 from gate.adapters.trace import create_trace_router
 from gate.architect import ArchitectConfig
 from gate.ask_resolver import AskResolver, AskResolverConfig
 from gate.audit import AuditConfig, load_signer, resolve_hmac_key
+from gate.control_plane import RUN_DIR
+from gate.fsutil import file_digest
+from gate.halt import HaltStore
+from gate.models import SystemMetadata
 from gate.presets import resolve_extends
+from gate.providers import config_dir
 from gate.sanitizer import OutputSanitizer, OutputSanitizerConfig, build_output_sanitizer
 from gate.scheduler import AuditSink, Scheduler
-from gate.telemetry import TelemetryConfig, build_telemetry
+from gate.service import remove_serving, write_serving
+from gate.telemetry import (
+    DecisionTelemetry,
+    TelemetryConfig,
+    build_resource_attributes,
+    build_telemetry,
+)
+from gate.telemetry_config import TelemetryTarget, load_target, telemetry_path
 from gate.trace import TraceBuffer
 from gate.unit import GateUnit
 from gate.units.lockdown import PolicyLockUnit
@@ -56,7 +82,10 @@ _FORBIDDEN_KEYS: Final = ("shadow", "shadow_mode")
 _TRUE_VALUES: Final = frozenset({"1", "true"})
 LOCKFILE_NAME: Final = ".gate.lock"
 LOCKFILE_VERSION: Final = 1
+_BACKLOG: Final = 2048
+_STARTUP_FAILURE: Final = 3
 _DIGEST_RE: Final = re.compile(r"[0-9a-f]{64}")
+_LOG: Final = logging.getLogger(__name__)
 
 
 def load_config(path: Path) -> dict[str, Any]:
@@ -133,6 +162,7 @@ def parse_config(raw: bytes, source: str = "gate.yaml") -> dict[str, Any]:
     OutputSanitizerConfig.from_config(data.get("output_sanitizer"))
     AuditConfig.from_config(data.get("audit"))
     TelemetryConfig.from_config(data.get("telemetry"))
+    SystemMetadata.from_config(data.get("system"))
     return data
 
 
@@ -262,6 +292,61 @@ def _with_env_overrides(
     return audit_config, telemetry_config
 
 
+def _telemetry_target() -> TelemetryTarget | None:
+    """Load ``telemetry.json``; a malformed file is logged and never blocks startup."""
+    try:
+        return load_target()
+    except ValueError as exc:
+        _LOG.warning("telemetry: ignoring the telemetry target: %s", exc)
+        return None
+
+
+def _open_control_plane(scheduler: Scheduler, holder: AdminToken, run_dir: Path) -> str | None:
+    """Restore human stops and issue this boot's admin token (``SPEC.md`` §29.1, §29.4)."""
+    scheduler.attach_halt_store(HaltStore(run_dir))
+    try:
+        token = admin_token.create_token(run_dir)
+    except OSError as exc:  # enforcement must not depend on the kill switch
+        _LOG.warning(
+            "admin: cannot write %s (%s); `gate stop` and `gate resume` will not work",
+            run_dir / admin_token.TOKEN_FILE,
+            type(exc).__name__,
+        )
+        return None
+    holder.set(token)
+    return token
+
+
+def _record_serving(app: FastAPI, run_dir: Path) -> None:
+    """Let ``gate status`` and ``gate check`` see what a real daemon loaded (``SPEC.md`` §22.4)."""
+    address: tuple[str, int] | None = getattr(app.state, "address", None)
+    if address is None:  # not served by ``main``
+        return
+    try:
+        write_serving(run_dir, host=address[0], port=address[1], **app.state.loaded)
+    except OSError as exc:  # enforcement must not depend on it
+        _LOG.warning("cannot record the loaded configuration (%s)", type(exc).__name__)
+
+
+def _lifespan(telemetry: DecisionTelemetry, scheduler: Scheduler, holder: AdminToken) -> Any:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        run_dir = config_dir(os.environ) / RUN_DIR
+        token = _open_control_plane(scheduler, holder, run_dir)
+        telemetry.start()
+        _record_serving(app, run_dir)
+        try:
+            yield
+        finally:
+            remove_serving(run_dir)
+            holder.set(None)
+            if token is not None:
+                admin_token.remove_token(run_dir, token)
+            await asyncio.to_thread(telemetry.close)
+
+    return lifespan
+
+
 def create_app(
     *,
     config_path: Path | None = None,
@@ -269,6 +354,8 @@ def create_app(
     http_client: httpx.AsyncClient | None = None,
     tracer_provider: Any = None,
     shadow: bool = False,
+    meter_provider: Any = None,
+    logger_provider: Any = None,
 ) -> FastAPI:
     """Create the ``gate-daemon`` FastAPI application.
 
@@ -285,12 +372,18 @@ def create_app(
         used only when ``telemetry.otel_enabled`` is true.
     shadow : bool
         Shadow mode (``SPEC.md`` §21.1); effective as ``shadow or $GATE_SHADOW_MODE``.
+    meter_provider : Any
+        Optional OpenTelemetry meter provider for the metrics of ``SPEC.md`` §27.4.
+    logger_provider : Any
+        Optional OpenTelemetry logger provider for decision logs (``SPEC.md`` §27.5). If any
+        provider is injected, only the injected signals are emitted.
 
     Returns
     -------
     FastAPI
-        Application with the Claude Code, AuthZEN, ``extAuthz`` and Gemini CLI adapters
-        and the read-only ``/trace`` routes mounted (``app.state.trace``).
+        Application with the Claude Code, AuthZEN, ``extAuthz``, Gemini CLI, Cursor, Codex and
+        Antigravity adapters, the token-protected ``/admin`` routes and the read-only
+        ``/trace`` routes mounted (``app.state.trace``).
 
     Raises
     ------
@@ -311,6 +404,8 @@ def create_app(
     ask_resolver: AskResolver | None = None
     output_sanitizer: OutputSanitizer | None = None
     max_repeated_denials: int | None = None
+    system: SystemMetadata | None = None
+    shadow = shadow or _env_flag(SHADOW_MODE_ENV)
     lockdown_reason = policy_lock_violation(raw, config_path.parent / LOCKFILE_NAME)
     if lockdown_reason is not None:
         # The bytes failed the Policy Lock: never parse them, not even for audit/telemetry.
@@ -325,12 +420,17 @@ def create_app(
         SecurityPolicy.from_config(security_config)  # fail fast on an invalid policy
         if config.get("allow_mode") == "auto_approve":
             allow_mode = "auto_approve"
-        unit = SecurityGateUnit(policy_version=policy_version, http_client=http_client)
+        unit = SecurityGateUnit(
+            policy_version=policy_version,
+            http_client=http_client,
+            protected_globs=HOOK_CONFIG_GLOBS,
+        )
         units, unit_configs = [unit], {unit.name: security_config}
         max_denials = config.get("loop_breaker", {}).get("max_denials", 3)
         max_repeated_denials = config.get("loop_breaker", {}).get("max_repeated_denials")
         audit_config = AuditConfig.from_config(config.get("audit"))
         telemetry_config = TelemetryConfig.from_config(config.get("telemetry"))
+        system = SystemMetadata.from_config(config.get("system"))
         resolver_config = AskResolverConfig.from_config(config.get("ask_resolver"))
         if resolver_config.enabled:  # opt-in only, from the locked policy (SPEC.md §26.1)
             ask_resolver = AskResolver(resolver_config, http_client=http_client)
@@ -342,24 +442,55 @@ def create_app(
     signer = load_signer(audit_config)  # raises AuditSigningError: fail closed
     hmac_key = resolve_hmac_key()
     trace = TraceBuffer(hmac_key=hmac_key)
+    telemetry_sha256 = file_digest(telemetry_path())  # before loading: never miss a change
+    target = _telemetry_target()
+    policy_sha256 = policy_digest(raw)
     telemetry = build_telemetry(
-        telemetry_config, hmac_key=hmac_key, tracer_provider=tracer_provider
+        telemetry_config,
+        hmac_key=hmac_key,
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        logger_provider=logger_provider,
+        target=target,
+        resource_attributes=build_resource_attributes(
+            telemetry_config,
+            target=target,
+            shadow=shadow,
+            lockdown=lockdown_reason is not None,
+            policy_sha256=policy_sha256,
+            system=system,
+        ),
+        policy_sha256=policy_sha256,
     )
     scheduler = Scheduler(
         units=units,
         unit_configs=unit_configs,
         max_denials=max_denials,
         policy_version=policy_version,
-        audit_sink=AuditSink(audit_path, hmac_key=hmac_key, signer=signer),
+        audit_sink=AuditSink(audit_path, hmac_key=hmac_key, signer=signer, system=system),
         telemetry=telemetry,
-        shadow=shadow or _env_flag(SHADOW_MODE_ENV),
+        shadow=shadow,
         trace=trace,
         ask_resolver=ask_resolver,
         max_repeated_denials=max_repeated_denials,
         output_sanitizer=output_sanitizer,
+        policy_sha256=policy_sha256,
     )
 
-    app = FastAPI(title="gate-daemon", version=__version__)
+    telemetry.observe_sessions(scheduler.session_counts)
+
+    holder = AdminToken()
+    app = FastAPI(
+        title="gate-daemon",
+        version=__version__,
+        lifespan=_lifespan(telemetry, scheduler, holder),
+    )
+    app.state.loaded = {
+        "policy": config_path.absolute(),
+        "shadow": shadow,
+        "digests": {"policy_sha256": policy_sha256, "telemetry_sha256": telemetry_sha256},
+    }
+    app.state.telemetry = telemetry
     app.state.scheduler = scheduler
     app.state.trace = trace
     app.include_router(create_trace_router(trace))
@@ -367,19 +498,72 @@ def create_app(
     app.include_router(create_authzen_router(scheduler, telemetry=telemetry))
     app.include_router(create_ext_authz_router(scheduler, telemetry=telemetry))
     app.include_router(create_gemini_router(scheduler))
+    app.include_router(create_cursor_router(scheduler))
+    app.include_router(create_codex_router(scheduler))
+    app.include_router(create_antigravity_router(scheduler))
+    app.include_router(create_admin_router(scheduler, holder, telemetry=telemetry))
     return app
 
 
+def _address() -> tuple[str, int]:
+    return os.environ.get("GATE_HOST", "127.0.0.1"), int(os.environ.get("GATE_PORT", "8000"))
+
+
+def create_served_app() -> FastAPI:
+    """Create the app of a real daemon, which records what it loaded while it serves.
+
+    Returns
+    -------
+    FastAPI
+        ``create_app()`` that keeps ``<config_dir>/run/serving.json`` (``SPEC.md`` §22.4).
+    """
+    app = create_app()
+    app.state.address = _address()
+    return app
+
+
+def _listen(host: str, port: int) -> socket.socket:
+    """Claim the daemon's port, never sharing it with a running daemon."""
+    family, _, _, _, address = socket.getaddrinfo(
+        host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
+    )[0]
+    listener = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        if sys.platform == "win32":  # SO_REUSEADDR there would let two daemons share the port
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(address)
+        listener.listen(_BACKLOG)
+    except OSError:
+        listener.close()
+        raise
+    return listener
+
+
 def main() -> None:
-    """Serve ``gate-daemon`` with uvicorn (``GATE_HOST`` / ``GATE_PORT`` override)."""
+    """Serve ``gate-daemon`` with uvicorn (``GATE_HOST`` / ``GATE_PORT`` override).
+
+    The port is claimed before the app starts, so a daemon that cannot serve never replaces the
+    admin token of the one that does (``SPEC.md`` §29.1).
+    """
     import uvicorn
 
-    uvicorn.run(
-        "gate.main:create_app",
-        factory=True,
-        host=os.environ.get("GATE_HOST", "127.0.0.1"),
-        port=int(os.environ.get("GATE_PORT", "8000")),
-    )
+    host, port = _address()
+    try:
+        listener = _listen(host, port)
+    except OSError as exc:
+        sys.exit(f"gate-daemon: cannot listen on {host}:{port} ({exc.strerror or exc})")
+    config = uvicorn.Config("gate.main:create_served_app", factory=True, host=host, port=port)
+    server = uvicorn.Server(config)
+    try:
+        server.run(sockets=[listener])
+    except KeyboardInterrupt:
+        pass
+    finally:
+        listener.close()
+    if not server.started:
+        sys.exit(_STARTUP_FAILURE)
 
 
 if __name__ == "__main__":

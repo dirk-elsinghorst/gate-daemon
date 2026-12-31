@@ -56,6 +56,19 @@ from gate.audit import (
     line_digest,
     resolve_hmac_key,
 )
+from gate.halt import (
+    HUMAN_STOP_GATE,
+    HUMAN_STOP_RULE,
+    STOP_ALL_REASON,
+    STOP_SESSION_REASON,
+    ControlAction,
+    HaltState,
+    HaltStore,
+    NothingToClearError,
+    StopRecord,
+    sanitize_operator,
+    sanitize_reason,
+)
 from gate.identity import (
     ADMITTING_TIERS,
     DEFAULT_IDENTITY_KEYS,
@@ -77,6 +90,7 @@ from gate.models import (
     SecurityContract,
     SessionState,
     Stage,
+    SystemMetadata,
     TrustTier,
     ViewDecision,
 )
@@ -87,7 +101,7 @@ from gate.unit import GateUnit
 
 LOOP_BREAKER_GATE: Final = "loop-breaker"
 #: Rule ids of hard boundaries that shadow mode never relaxes (``SPEC.md`` §21.1).
-BOUNDARY_RULES: Final = frozenset({"builtin:policy-lock", "builtin:self-protect"})
+BOUNDARY_RULES: Final = frozenset({"builtin:policy-lock", "builtin:self-protect", HUMAN_STOP_RULE})
 _MAX_LINEAGE_NODES: Final = 16
 _MAX_SANITIZED_LINKS: Final = 256
 PROMPT_NODE: Final = 0
@@ -110,6 +124,83 @@ class DecisionRecorder(Protocol):
             Final verdict.
         duration_ms : float
             Wall time of the evaluation.
+        """
+
+
+@dataclass(frozen=True)
+class AuditReceipt:
+    """One written ``audit.jsonl`` line (``SPEC.md`` §27.5).
+
+    Attributes
+    ----------
+    statement : dict[str, Any]
+        The in-toto statement (inside a DSSE envelope on disk when signed).
+    seq : int
+        Its 1-based position in the chain.
+    entry_digest : str
+        ``gate.audit.line_digest`` of the line as written: the next line's ``prev_digest``.
+    """
+
+    statement: dict[str, Any]
+    seq: int
+    entry_digest: str
+
+
+@dataclass(frozen=True)
+class SessionCounts:
+    """Aggregate session numbers (``SPEC.md`` §27.4).
+
+    Attributes
+    ----------
+    active : int
+        Sessions held in memory (never evicted before a restart).
+    tainted : int
+        Sessions with at least one session-scope label.
+    frozen : int
+        Sessions whose next action would escalate: frozen by the Loop Breaker or stopped by a
+        human, and during a global stop every session held in memory (``SPEC.md`` §29.6).
+    """
+
+    active: int
+    tainted: int
+    frozen: int
+
+
+@runtime_checkable
+class ReceiptRecorder(Protocol):
+    """Optional recorder capability: learn which audit line attests a decision (§27.5)."""
+
+    def record_receipt(self, event: GateEvent, verdict: GateVerdict, receipt: AuditReceipt) -> None:
+        """Record one written audit receipt; implementations must not raise.
+
+        Parameters
+        ----------
+        event : GateEvent
+            Evaluated event.
+        verdict : GateVerdict
+            Final verdict.
+        receipt : AuditReceipt
+            The line written for it.
+        """
+
+
+@runtime_checkable
+class ControlRecorder(Protocol):
+    """Optional recorder capability: learn of human stops, resumes and unfreezes (§29.6)."""
+
+    def record_control(
+        self, action: ControlAction, session_id: str | None, receipt: AuditReceipt
+    ) -> None:
+        """Record one control action; implementations must not raise.
+
+        Parameters
+        ----------
+        action : ControlAction
+            What the operator did.
+        session_id : str or None
+            Affected session; ``None`` for all.
+        receipt : AuditReceipt
+            The line written for it.
         """
 
 
@@ -299,6 +390,8 @@ class AuditSink:
         ``gate.audit.resolve_hmac_key`` on first use when ``None``.
     signer : DsseSigner or None
         When given, every line is a signed DSSE envelope around the statement.
+    system : SystemMetadata or None
+        When given, every predicate carries it as ``system`` (``SPEC.md`` §27.3).
 
     Notes
     -----
@@ -314,7 +407,9 @@ class AuditSink:
         *,
         hmac_key: bytes | None = None,
         signer: DsseSigner | None = None,
+        system: SystemMetadata | None = None,
     ) -> None:
+        self._system = None if system is None else system.model_dump(exclude_none=True)
         self.path = path
         self._hmac_key = hmac_key
         self._signer = signer
@@ -402,7 +497,7 @@ class AuditSink:
             )
             return statement
 
-        return self._append(build)
+        return self._append(build).statement
 
     def record(
         self, event: GateEvent, verdict: GateVerdict, *, duration_ms: float = 0.0
@@ -427,17 +522,114 @@ class AuditSink:
         dict[str, Any]
             The statement that was written (inside a DSSE envelope when signed).
         """
+        return self.record_receipt(event, verdict, duration_ms=duration_ms).statement
+
+    def record_receipt(
+        self, event: GateEvent, verdict: GateVerdict, *, duration_ms: float = 0.0
+    ) -> AuditReceipt:
+        """Append an attestation like ``record`` and return its receipt (``SPEC.md`` §27.5).
+
+        Parameters
+        ----------
+        event : GateEvent
+            Evaluated event.
+        verdict : GateVerdict
+            Resulting verdict.
+        duration_ms : float
+            Wall time spent evaluating the event.
+
+        Returns
+        -------
+        AuditReceipt
+            The statement, its ``seq`` and the digest of the line as written.
+        """
         return self._append(
             lambda key, seq, prev: self._statement(event, verdict, duration_ms, key, seq, prev)
         )
 
-    def _append(self, build: Callable[[bytes, int, str | None], dict[str, Any]]) -> dict[str, Any]:
+    def record_control(
+        self,
+        action: ControlAction,
+        *,
+        session_id: str | None,
+        reason: str,
+        operator: str,
+        policy_sha256: str,
+        policy_version: str,
+    ) -> AuditReceipt:
+        """Append an attestation of one human control action (``SPEC.md`` §29.5).
+
+        Parameters
+        ----------
+        action : ControlAction
+            ``human_stop``, ``human_resume`` or ``human_unfreeze``.
+        session_id : str or None
+            Affected session; ``None`` for all.
+        reason : str
+            Sanitized reason.
+        operator : str
+            Sanitized operator name.
+        policy_sha256 : str
+            Digest of the policy bytes in force.
+        policy_version : str
+            Policy version.
+
+        Returns
+        -------
+        AuditReceipt
+            The statement, its ``seq`` and the digest of the line as written.
+        """
+        scope = "all" if session_id is None else "session"
+        subject = {"action": action, "session_id": session_id}
+        subject |= {"reason": reason, "operator": operator}
+
+        def build(key: bytes, seq: int, prev_digest: str | None) -> dict[str, Any]:
+            canonical = json.dumps(subject, sort_keys=True, separators=(",", ":"))
+            return {
+                "_type": IN_TOTO_STATEMENT_TYPE,
+                "subject": [
+                    {
+                        "name": f"{'*' if session_id is None else session_id}/{action}",
+                        "digest": {"hmac-sha256": hmac_hex(key, canonical.encode("utf-8"))},
+                    }
+                ],
+                "predicateType": DECISION_PREDICATE_TYPE,
+                "predicate": {
+                    "timestamp": datetime.now(UTC).isoformat(),
+                    "session_id": session_id,
+                    "hook_stage": None,
+                    "actor": "human",
+                    "action": action,
+                    "target_summary": f"scope: {scope}",
+                    "gate": HUMAN_STOP_GATE,
+                    "decision": None,
+                    "stage": None,
+                    "reason": reason,
+                    "rule_id": HUMAN_STOP_RULE,
+                    "policy_version": policy_version,
+                    "duration_ms": 0.0,
+                    "shadow": False,
+                    "human_control": {
+                        "operator": operator,
+                        "scope": scope,
+                        "policy_sha256": policy_sha256,
+                    },
+                    "seq": seq,
+                    "prev_digest": prev_digest,
+                },
+            }
+
+        return self._append(build)
+
+    def _append(self, build: Callable[[bytes, int, str | None], dict[str, Any]]) -> AuditReceipt:
         key = self._key()
         with self._lock:
             if self._chain is None:
                 self._chain = self._load_chain()
             seq, prev_digest = self._chain[0] + 1, self._chain[1]
             statement = build(key, seq, prev_digest)
+            if self._system is not None:
+                statement["predicate"]["system"] = dict(self._system)
             line = json.dumps(statement, sort_keys=True, separators=(",", ":"))
             if self._signer is not None:
                 envelope = self._signer.envelope(line.encode("utf-8"))
@@ -445,8 +637,9 @@ class AuditSink:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.open("a", encoding="utf-8") as handle:
                 handle.write(line + "\n")
-            self._chain = (seq, line_digest(line))
-        return statement
+            entry_digest = line_digest(line)
+            self._chain = (seq, entry_digest)
+        return AuditReceipt(statement=statement, seq=seq, entry_digest=entry_digest)
 
     @staticmethod
     def _base_statement(
@@ -584,6 +777,8 @@ class Scheduler:
     output_sanitizer : OutputSanitizer or None
         Opt-in ``post_action`` output sanitizer (``SPEC.md`` §26.7); inert unless its config is
         enabled.
+    policy_sha256 : str
+        Digest of the policy bytes, stamped on control receipts (``SPEC.md`` §29.5).
 
     Raises
     ------
@@ -607,6 +802,7 @@ class Scheduler:
         ask_resolver: AskResolver | None = None,
         max_repeated_denials: int | None = None,
         output_sanitizer: OutputSanitizer | None = None,
+        policy_sha256: str = "",
     ) -> None:
         if not units:
             raise ValueError("Scheduler requires at least one GateUnit")
@@ -638,6 +834,13 @@ class Scheduler:
         self._ask_resolver = ask_resolver if ask_resolver and ask_resolver.enabled else None
         # Clean prompt text per session, kept only for an enabled resolver (SPEC.md §26.1).
         self._clean_prompts: dict[str, str] = {}
+        self._policy_sha256 = policy_sha256
+        # Human stops (SPEC.md §29): an immutable value, replaced in one assignment, so an event
+        # being evaluated never sees half of a change. The lock only orders the operators.
+        self._halt = HaltState()
+        self._halt_store: HaltStore | None = None
+        self._halt_saved = False
+        self._halt_lock = threading.Lock()
 
     @property
     def policy_version(self) -> str:
@@ -685,14 +888,23 @@ class Scheduler:
             verdict is logged too (``WARNING``, or ``INFO`` for ``ASK``).
         """
         started = time.perf_counter()
-        state = self._session(event.session_id)
+        stopped = self.human_stop(event.session_id)
+        if stopped is None:
+            state = self._session(event.session_id)
+        else:  # runs nothing, not even the creation of an unseen session
+            state = self._sessions.get(event.session_id) or SessionState(event.session_id)
         lineage: dict[str, list[str]] = {}
-        if state.frozen and not self._shadow:
+        if stopped is not None:
+            verdict = stopped
+        elif state.frozen and not self._shadow:
             verdict = self._escalation(state)
         else:
             verdict, lineage = await self._run_waves(state, event)
             verdict = await self._resolve_ask(state, event, verdict)
-            if self._shadow:
+            stopped = self.human_stop(event.session_id)  # it may have arrived meanwhile
+            if stopped is not None:
+                verdict = stopped
+            elif self._shadow:
                 verdict = self._apply_shadow(state, verdict, event.action)
             else:
                 verdict = self._apply_loop_breaker(state, verdict, event.action)
@@ -712,11 +924,14 @@ class Scheduler:
                 " shadow=true" if verdict.shadow else "",
             )
         duration_ms = (time.perf_counter() - started) * 1000.0
+        receipt: AuditReceipt | None = None
         if self._audit is not None:
-            self._audit.record(event, verdict, duration_ms=duration_ms)
+            receipt = self._audit.record_receipt(event, verdict, duration_ms=duration_ms)
         if self._telemetry is not None:
             try:
                 self._telemetry.record(event, verdict, duration_ms)
+                if receipt is not None and isinstance(self._telemetry, ReceiptRecorder):
+                    self._telemetry.record_receipt(event, verdict, receipt)
             except Exception as exc:  # telemetry must never affect a decision
                 _LOG.warning("telemetry: recorder failed (%s)", type(exc).__name__)
         if self._trace is not None:
@@ -748,6 +963,271 @@ class Scheduler:
             The live state (ledger, Loop Breaker counters, admitted identity digests).
         """
         return self._sessions.get(session_id)
+
+    def session_counts(self) -> SessionCounts:
+        """Count active, tainted and frozen sessions (``SPEC.md`` §27.4).
+
+        Works on snapshots, so a metric reader's thread may call it while events are evaluated.
+
+        Returns
+        -------
+        SessionCounts
+            Aggregate numbers only, never a session id.
+        """
+        states = list(self._sessions.values())
+        halt = self._halt
+        frozen = {s.session_id for s in states if s.frozen or halt.everything is not None}
+        return SessionCounts(
+            active=len(states),
+            tainted=sum(
+                1 for state in states if any(e.taint_flags for e in list(state.provenance))
+            ),
+            frozen=len(frozen | set(halt.sessions)),
+        )
+
+    # ----------------------------------------------------------------- human stops (§29)
+
+    @property
+    def halt(self) -> HaltState:
+        """The human stops in force (read-only, ``SPEC.md`` §29.3)."""
+        return self._halt
+
+    @property
+    def halt_saved(self) -> bool:
+        """Whether the human stops in force would survive a restart (``SPEC.md`` §29.4)."""
+        return self._halt_saved
+
+    def attach_halt_store(self, store: HaltStore) -> None:
+        """Load the saved human stops and keep later changes in ``store``.
+
+        Parameters
+        ----------
+        store : HaltStore
+            Where stops survive a restart.
+        """
+        with self._halt_lock:
+            self._halt_store = store
+            self._halt = store.load()
+            self._halt_saved = True
+        if self._halt.active:
+            _LOG.warning(
+                "human stop restored: all=%s sessions=%d",
+                self._halt.everything is not None,
+                len(self._halt.sessions),
+            )
+
+    def human_stop(self, session_id: str) -> GateVerdict | None:
+        """Return the verdict of a human stop that covers a session, if there is one.
+
+        Parameters
+        ----------
+        session_id : str
+            Session identifier (it may be unknown).
+
+        Returns
+        -------
+        GateVerdict or None
+            An ``ESCALATE`` that no mode or policy relaxes; ``None`` when nothing is stopped.
+        """
+        halt = self._halt
+        if halt.everything is not None:
+            reason = STOP_ALL_REASON
+        elif session_id in halt.sessions:
+            reason = STOP_SESSION_REASON
+        else:
+            return None
+        return GateVerdict(
+            gate_name=HUMAN_STOP_GATE,
+            decision="ESCALATE",
+            stage="deterministic",
+            reason=reason,
+            policy_version=self._policy_version,
+            rule_id=HUMAN_STOP_RULE,
+        )
+
+    def stop_all(self, *, reason: str, operator: str) -> AuditReceipt | None:
+        """Stop every session, known or not, until ``resume`` (``SPEC.md`` §29.3).
+
+        Parameters
+        ----------
+        reason : str
+            Why (sanitized here).
+        operator : str
+            Who (sanitized here).
+
+        Returns
+        -------
+        AuditReceipt or None
+            The receipt; ``None`` if none could be written. The stop holds either way.
+
+        Raises
+        ------
+        ValueError
+            If the reason is empty.
+        """
+        return self._stop(None, reason, operator)
+
+    def stop_session(self, session_id: str, *, reason: str, operator: str) -> AuditReceipt | None:
+        """Stop one session, seen or not, until ``unfreeze_session`` (``SPEC.md`` §29.3).
+
+        Parameters
+        ----------
+        session_id : str
+            Session to stop.
+        reason : str
+            Why (sanitized here).
+        operator : str
+            Who (sanitized here).
+
+        Returns
+        -------
+        AuditReceipt or None
+            The receipt; ``None`` if none could be written. The stop holds either way.
+
+        Raises
+        ------
+        ValueError
+            If the reason is empty.
+        """
+        return self._stop(session_id, reason, operator)
+
+    def resume(self, *, reason: str, operator: str) -> AuditReceipt | None:
+        """Lift the global stop only; frozen sessions stay frozen (``SPEC.md`` §29.4).
+
+        Parameters
+        ----------
+        reason : str
+            Why (sanitized here).
+        operator : str
+            Who (sanitized here).
+
+        Returns
+        -------
+        AuditReceipt or None
+            The receipt; ``None`` without an audit sink.
+
+        Raises
+        ------
+        NothingToClearError
+            If there is no global stop.
+        ValueError
+            If the reason is empty.
+        OSError
+            If the receipt or the state cannot be written; everything stays stopped.
+        """
+        reason, operator = sanitize_reason(reason), sanitize_operator(operator)
+        with self._halt_lock:
+            if self._halt.everything is None:
+                raise NothingToClearError("the agents are not halted")
+            receipt = self._clear("human_resume", None, reason, operator)
+        return receipt
+
+    def unfreeze_session(
+        self, session_id: str, *, reason: str, operator: str
+    ) -> AuditReceipt | None:
+        """Lift a human stop and a Loop Breaker freeze of one session (``SPEC.md`` §29.4).
+
+        The denial counters restart; provenance, taint, allow counts and contracts are kept.
+
+        Parameters
+        ----------
+        session_id : str
+            Session to unfreeze.
+        reason : str
+            Why (sanitized here).
+        operator : str
+            Who (sanitized here).
+
+        Returns
+        -------
+        AuditReceipt or None
+            The receipt; ``None`` without an audit sink.
+
+        Raises
+        ------
+        NothingToClearError
+            If the session is not frozen.
+        ValueError
+            If the reason is empty.
+        OSError
+            If the receipt or the state cannot be written; the session stays frozen.
+        """
+        reason, operator = sanitize_reason(reason), sanitize_operator(operator)
+        with self._halt_lock:
+            state = self._sessions.get(session_id)
+            frozen = state is not None and state.frozen
+            if session_id not in self._halt.sessions and not frozen:
+                raise NothingToClearError("the session is not frozen")
+            receipt = self._clear("human_unfreeze", session_id, reason, operator)
+            if state is not None:
+                state.consecutive_denials = 0
+                state.repeated_denials.clear()
+                state.frozen_reason = None
+                state.frozen = False
+        return receipt
+
+    def _stop(self, session_id: str | None, reason: str, operator: str) -> AuditReceipt | None:
+        """Stop first, then save and attest: a failure to record never keeps agents running."""
+        reason, operator = sanitize_reason(reason), sanitize_operator(operator)
+        with self._halt_lock:
+            self._halt = self._halt.with_stop(session_id, StopRecord.now(reason, operator))
+            try:
+                self._save_halt(self._halt)
+            except OSError as exc:
+                self._halt_saved = False
+                _LOG.error("human stop is active but not saved (%s)", type(exc).__name__)
+            try:
+                receipt = self._attest("human_stop", session_id, reason, operator)
+            except Exception as exc:  # the stop outranks its receipt
+                _LOG.error("human stop is active but not audited (%s)", type(exc).__name__)
+                receipt = None
+        return receipt
+
+    def _clear(
+        self, action: ControlAction, session_id: str | None, reason: str, operator: str
+    ) -> AuditReceipt | None:
+        """Attest, save, and only then lift a stop; any failure leaves it in place.
+
+        The receipt comes first: on a full disk nothing has changed when it fails.
+        """
+        cleared = self._halt.without(session_id)
+        receipt = self._attest(action, session_id, reason, operator)
+        try:
+            self._save_halt(cleared)
+        except OSError:
+            try:  # correct the record: the line above did not take effect
+                self._attest("human_stop", session_id, "not lifted: state not saved", operator)
+            except Exception as exc:
+                _LOG.error("audit: correction failed (%s)", type(exc).__name__)
+            raise
+        self._halt = cleared
+        return receipt
+
+    def _save_halt(self, halt: HaltState) -> None:
+        if self._halt_store is not None:
+            self._halt_store.save(halt)
+            self._halt_saved = True
+
+    def _attest(
+        self, action: ControlAction, session_id: str | None, reason: str, operator: str
+    ) -> AuditReceipt | None:
+        _LOG.warning("%s scope=%s", action, "all" if session_id is None else "session")
+        if self._audit is None:
+            return None
+        receipt = self._audit.record_control(
+            action,
+            session_id=session_id,
+            reason=reason,
+            operator=operator,
+            policy_sha256=self._policy_sha256,
+            policy_version=self._policy_version,
+        )
+        if isinstance(self._telemetry, ControlRecorder):
+            try:
+                self._telemetry.record_control(action, session_id, receipt)
+            except Exception as exc:  # telemetry must never affect a control action
+                _LOG.warning("telemetry: recorder failed (%s)", type(exc).__name__)
+        return receipt
 
     def admit_user_prompt(self, session_id: str, prompt: str) -> None:
         """Admit the identities typed in the clean user prompt (``SPEC.md`` §14.3).
@@ -923,7 +1403,8 @@ class Scheduler:
         state = self._session(event.session_id)
         raw = await asyncio.to_thread(self._collect, state, event)
         sanitizer = self._output_sanitizer
-        if sanitizer is None or event.result is None:
+        stopped = self.human_stop(event.session_id) is not None  # no review (SPEC.md §29.3)
+        if sanitizer is None or event.result is None or stopped:
             return PostActionResult(
                 self._append_entry(state, event, raw), None, event.result, False
             )

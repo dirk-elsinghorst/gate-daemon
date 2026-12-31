@@ -22,21 +22,29 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from gate import audit, credentials
+from gate import audit, cli_clients, credentials
 from gate.credentials import KeyringUnavailableError, KeyStore
 from gate.fsutil import atomic_write
 from gate.main import AUDIT_SIGN_ENV, POLICY_DIGEST_ENV, parse_config
+from gate.policy_edit import PolicyEditError, edit_policy
 from gate.policy_files import config_dir, lock_policy, resolve_policy
-from gate.templates import HEADERS, starter_policy, writes_hooks
+from gate.templates import FOOTERS, HEADERS, starter_policy, writes_hooks
 from gate.units.policy import SecurityPolicy
 
 __all__ = [
+    "InitError",
     "cmd_audit_enable",
     "cmd_audit_pubkey",
     "cmd_init",
+    "ensure_hmac_key",
     "gate_hooks",
+    "is_gate_hook",
     "managed_settings",
     "merge_hooks",
+    "merged_settings",
+    "signed_policy",
+    "starter_policy_text",
+    "write_keypair",
 ]
 
 EXIT_OK: Final = 0
@@ -114,7 +122,19 @@ def managed_settings(url: str) -> dict[str, Any]:
     }
 
 
-def _is_gate_hook(hook: Any) -> bool:
+def is_gate_hook(hook: Any) -> bool:
+    """Return whether a settings hook is GATE-owned (``SPEC.md`` §22.1).
+
+    Parameters
+    ----------
+    hook : Any
+        One entry of a ``hooks`` list.
+
+    Returns
+    -------
+    bool
+        ``True`` for an ``http`` hook with one of GATE's paths, whatever the host.
+    """
     if not isinstance(hook, Mapping) or hook.get("type") != "http":
         return False
     url = hook.get("url")
@@ -162,7 +182,7 @@ def merge_hooks(settings: Mapping[str, Any], url: str) -> dict[str, Any]:
             if not isinstance(inner, list):
                 kept.append(entry)
                 continue
-            foreign = [hook for hook in inner if not _is_gate_hook(hook)]
+            foreign = [hook for hook in inner if not is_gate_hook(hook)]
             if len(foreign) == len(inner):
                 kept.append(entry)
             elif foreign:
@@ -174,7 +194,26 @@ def merge_hooks(settings: Mapping[str, Any], url: str) -> dict[str, Any]:
     return merged
 
 
-def _settings_text(path: Path, url: str) -> str:
+def merged_settings(path: Path, url: str) -> str:
+    """Return the settings file ``path`` with GATE's hooks merged in; writes nothing.
+
+    Parameters
+    ----------
+    path : Path
+        Settings file (it may not exist).
+    url : str
+        Daemon base URL.
+
+    Returns
+    -------
+    str
+        The new file contents.
+
+    Raises
+    ------
+    InitError
+        If the file is not a JSON object with well-formed hooks.
+    """
     settings: Any = {}
     if path.exists():
         try:
@@ -188,10 +227,27 @@ def _settings_text(path: Path, url: str) -> str:
     return json.dumps(merge_hooks(settings, url), indent=2) + "\n"
 
 
-def _policy_text(template: str, scan: Path | None, path: Path) -> str:
-    text = HEADERS[template] + yaml.safe_dump(
+def starter_policy_text(template: str, scan: Path | None, path: Path) -> str:
+    """Return a validated starter policy with its comments.
+
+    Parameters
+    ----------
+    template : str
+        Template name.
+    scan : Path or None
+        Project directory to scan.
+    path : Path
+        Policy path, for messages.
+
+    Returns
+    -------
+    str
+        ``gate.yaml`` contents.
+    """
+    document = yaml.safe_dump(
         starter_policy(template, scan), sort_keys=False, default_flow_style=False
     )
+    text = HEADERS[template] + document + FOOTERS.get(template, "")
     parse_config(text.encode("utf-8"), str(path))  # never emit an invalid policy
     return text
 
@@ -212,6 +268,7 @@ def cmd_init(args: argparse.Namespace, keystore: KeyStore | None) -> int:
         ``0`` on success, ``1`` if nothing could be written.
     """
     template: str = args.template
+    client: str | None = None if args.client == "claude" else args.client
     if args.global_scope:
         policy_path = config_dir() / "gate.yaml"
         settings_path = Path.home() / ".claude" / "settings.json"
@@ -227,6 +284,14 @@ def cmd_init(args: argparse.Namespace, keystore: KeyStore | None) -> int:
         scan = directory
 
     write_policy = not args.hooks_only
+    if client is not None:
+        settings_path = cli_clients.hook_file(client, scan)
+        if policy_path.exists() and not args.force:  # add an agent to an existing policy
+            write_policy = False
+            print(f"Keeping the policy in {policy_path}.")
+            if args.signed:
+                _err("--signed needs a new policy; run `gate audit enable` instead")
+                return EXIT_ERROR
     blocked = [policy_path] if write_policy and policy_path.exists() else []
     if args.managed and settings_path.exists():
         blocked.append(settings_path)
@@ -237,12 +302,14 @@ def cmd_init(args: argparse.Namespace, keystore: KeyStore | None) -> int:
 
     try:
         settings_text: str | None = None
-        if args.managed:
+        if client is not None:
+            settings_text = cli_clients.merged(client, settings_path, args.daemon_url)
+        elif args.managed:
             settings_text = json.dumps(managed_settings(args.daemon_url), indent=2) + "\n"
         elif writes_hooks(template):
-            settings_text = _settings_text(settings_path, args.daemon_url)
-        policy_text = _policy_text(template, scan, policy_path) if write_policy else None
-    except InitError as exc:
+            settings_text = merged_settings(settings_path, args.daemon_url)
+        policy_text = starter_policy_text(template, scan, policy_path) if write_policy else None
+    except (InitError, cli_clients.HookFileError) as exc:
         _err(str(exc))
         return EXIT_ERROR
 
@@ -254,7 +321,10 @@ def cmd_init(args: argparse.Namespace, keystore: KeyStore | None) -> int:
         atomic_write(settings_path, settings_text)
         written.append(str(settings_path))
     print(f"Wrote {' and '.join(written)}.")
-    if settings_text is not None:
+    if client is not None:
+        for line in cli_clients.notes(client):
+            print(line)
+    elif settings_text is not None:
         print("Hooks: UserPromptSubmit fails open; PreToolUse/PostToolUse fail closed.")
     if args.managed:
         print(
@@ -265,6 +335,7 @@ def cmd_init(args: argparse.Namespace, keystore: KeyStore | None) -> int:
         print("No Claude Code hooks written. Point your gateway at:")
         print(f"  POST {args.daemon_url}/ext-authz")
         print(f"  POST {args.daemon_url}/access/v1/evaluation")
+        print("If it sends bare tool names (send_email), activate the allowlist in gate.yaml.")
     if args.signed:
         code = cmd_audit_enable(str(policy_path), keystore)
         if code != EXIT_OK:
@@ -280,32 +351,47 @@ def cmd_init(args: argparse.Namespace, keystore: KeyStore | None) -> int:
 # --------------------------------------------------------------------------- audit enable
 
 
-def _leading_comments(text: str) -> str:
-    lines: list[str] = []
-    for line in text.splitlines(keepends=True):
-        if not line.startswith("#"):
-            break
-        lines.append(line)
-    return "".join(lines)
+def signed_policy(raw: bytes, path: Path, key_file: Path) -> bytes:
+    """Return ``raw`` with audit signing on and every other byte unchanged (``SPEC.md`` §28.6).
 
+    Parameters
+    ----------
+    raw : bytes
+        Policy bytes.
+    path : Path
+        Policy path, for messages.
+    key_file : Path
+        Ed25519 private key file.
 
-def _signed_policy_text(raw: bytes, path: Path, key_file: Path) -> str:
-    text = raw.decode("utf-8")
-    document = yaml.safe_load(text)
-    if not isinstance(document, dict):
-        raise InitError(f"{path} must contain a YAML mapping")
-    block = document.get("audit")
-    audit_block = dict(block) if isinstance(block, Mapping) else {}
-    audit_block.update({"sign": True, "key_file": str(key_file)})
-    document["audit"] = audit_block
-    updated = _leading_comments(text) + yaml.safe_dump(
-        document, sort_keys=False, default_flow_style=False
-    )
-    parse_config(updated.encode("utf-8"), str(path))
+    Returns
+    -------
+    bytes
+        The validated, edited policy.
+
+    Raises
+    ------
+    ValueError
+        If the policy cannot be edited safely, or the result is not valid.
+    """
+    changes: dict[tuple[str, ...], object] = {
+        ("audit", "sign"): True,
+        ("audit", "key_file"): str(key_file),
+    }
+    updated = edit_policy(raw, changes)
+    parse_config(updated, str(path))
     return updated
 
 
-def _write_keypair(private: Path, public: Path) -> None:
+def write_keypair(private: Path, public: Path) -> None:
+    """Create an Ed25519 key pair; an existing private key is never overwritten.
+
+    Parameters
+    ----------
+    private : Path
+        Private key file (mode ``0600``).
+    public : Path
+        Public key file.
+    """
     private_pem, public_pem = audit.generate_keypair()
     private.parent.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(private, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -314,8 +400,19 @@ def _write_keypair(private: Path, public: Path) -> None:
     public.write_bytes(public_pem)
 
 
-def _ensure_hmac_key(keystore: KeyStore | None) -> str | None:
-    """Store a fresh HMAC key unless one exists; return it only if no keyring is usable."""
+def ensure_hmac_key(keystore: KeyStore | None) -> str | None:
+    """Store a fresh audit HMAC key in the keyring unless one exists.
+
+    Parameters
+    ----------
+    keystore : KeyStore or None
+        Keyring override.
+
+    Returns
+    -------
+    str or None
+        ``None``, or a fresh key (a secret) if no keyring is usable.
+    """
     try:
         store = keystore if keystore is not None else credentials.default_keystore()
         if store.get_password(credentials.KEYRING_SERVICE, audit.HMAC_KEYRING_USER):
@@ -350,11 +447,14 @@ def cmd_audit_enable(policy_arg: str | None, keystore: KeyStore | None) -> int:
     try:
         raw = policy.read_bytes()
         SecurityPolicy.from_config(parse_config(raw, str(policy))["security_unit"])
-        updated = _signed_policy_text(raw, policy, private)
+        updated = signed_policy(raw, policy, private)
     except OSError as exc:
         _err(f"cannot read {policy} ({type(exc).__name__}); nothing was written")
         return EXIT_ERROR
-    except (ValueError, TypeError, yaml.YAMLError, InitError) as exc:
+    except PolicyEditError as exc:
+        _err(f"{policy}: {exc}; nothing was written")
+        return EXIT_ERROR
+    except (ValueError, TypeError, yaml.YAMLError) as exc:
         _err(f"refusing to enable signing for an invalid policy: {exc}")
         return EXIT_ERROR
     present = [path.exists() for path in (private, public)]
@@ -365,7 +465,7 @@ def cmd_audit_enable(policy_arg: str | None, keystore: KeyStore | None) -> int:
 
     try:
         if not all(present):
-            _write_keypair(private, public)
+            write_keypair(private, public)
             print(f"wrote {private} (private, mode 0600) and {public} (public)")
         else:
             print(f"reusing the existing key pair in {keys}")
@@ -373,7 +473,7 @@ def cmd_audit_enable(policy_arg: str | None, keystore: KeyStore | None) -> int:
         _err(str(exc) if isinstance(exc, audit.AuditSigningError) else type(exc).__name__)
         return EXIT_ERROR
 
-    fallback = _ensure_hmac_key(keystore)
+    fallback = ensure_hmac_key(keystore)
     if fallback is None:
         print(f"audit HMAC key: keyring {credentials.KEYRING_SERVICE}/{audit.HMAC_KEYRING_USER}")
     else:
@@ -385,7 +485,7 @@ def cmd_audit_enable(policy_arg: str | None, keystore: KeyStore | None) -> int:
 
     mode = stat.S_IMODE(policy.stat().st_mode)
     atomic_write(policy, updated, mode)
-    digest, lockfile, snapshot = lock_policy(policy, updated.encode("utf-8"))
+    digest, lockfile, snapshot = lock_policy(policy, updated)
     print(f"signed audit enabled in {policy}; wrote {lockfile} (sha256 {digest})")
     print(f"snapshot: {snapshot}")
     print(f"verify with: gate verify-audit audit.jsonl --public-key {public}")

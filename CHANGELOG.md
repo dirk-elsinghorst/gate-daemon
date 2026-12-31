@@ -5,6 +5,48 @@ All notable changes to `gate-daemon` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.3.4] - 2026-12-30
+
+### Added
+
+- **Unified, metadata-only OpenTelemetry signals:** next to the existing `gate.decision` spans, the daemon can export six low-cardinality metrics (`gate.daemon.up`, `gate.decisions.total`, `gate.decision.duration`, `gate.sessions.active|tainted|frozen`) and one decision log record per `audit.jsonl` line, whose `entry_digest` is an external checkpoint for the local hash chain. Logging works across the OpenTelemetry SDK versions the package supports. Resource attributes add `service.instance.id`, `gate.mode`, `gate.lockdown` and `gate.policy_sha256`. No verdict or rule changes, and any telemetry or SDK failure is a warning, never an outage.
+- **`gate telemetry init | enable | status | disable`:** points the daemon at a local viewer (Grafana LGTM with the bundled `gate-fleet.json` dashboard, .NET Aspire, `otel-tui`, `otel-desktop-viewer`) or any OTLP/HTTP endpoint through `<config_dir>/telemetry.json`, without touching the locked policy. Standard `OTEL_*` variables take precedence. Auth header values stay in the environment or the OS keyring, bound to their endpoint. `gate telemetry status` repeats the viewer's URL and its start and stop commands.
+- **`gate setup`:** a guided first setup and a menu for later changes (shadow or enforce, Blind Critic, signed audit, telemetry, agent skills, hooks). Choices can be answered by number, name or Tab. It previews every change, starts the daemon before it installs the fail-closed hooks, and prints one secret-free command that repeats the setup.
+- **Read-only modes for coding agents:** `gate setup --inspect --json` reports the state and its issues, and `gate setup --dry-run --json` the planned changes and the command for them, both without secret values. In a Claude Code or Gemini CLI shell, `gate setup` refuses to change anything (exit `2`).
+- **Global agent skill install:** `gate setup --skill detected` installs `SKILL.md` with its reference guides for the agents found in your home directory. `python -m gate.skill_pack` packs the same folder as a reproducible zip for upload.
+- **Audited kill switch:** `gate stop --all | --session ID`, `gate resume` and `gate session unfreeze` let a human halt agents while the daemon keeps enforcing. Stopped calls return `ESCALATE` (`builtin:human-stop`) on every transport, also in shadow mode and for calls already being evaluated. Stops survive a restart (`<config_dir>/run/halt.json`), and each action leaves a chained (and, with signing on, signed) audit receipt and an OpenTelemetry security record. `gate session unfreeze` also lifts Loop Breaker freezes.
+- **Local admin boundary:** the `/admin` routes need a per-boot token in `<config_dir>/run/admin.token` (mode `0600`). `builtin:self-protect` now denies agents that directory and the control commands for every tool, reads included, whatever `self_protect` says.
+- **Stale-config warning:** `gate status` and `gate check` say when `gate.yaml` or `telemetry.json` changed after the running daemon started, and which command applies it, also for the OS service. `gate status` now reports an OS service or foreground daemon as running, and `gate reload` restarts the service.
+- **Cursor, OpenAI Codex CLI and Google Antigravity:** `gate init --client cursor|codex|antigravity` merges GATE into the agent's own hook file (`gemini` works too), and the dependency-free `gate hook --client ...` passes each event to the daemon and denies the tool call if it gets no answer. Tool names are translated, so one policy covers all agents; a Codex patch is checked file by file. `ASK` denies. Session ids get the agent's name as prefix. Codex 0.180.0 was tested live, Cursor and Antigravity against their published formats only.
+- **Guides:** `docs/HOWTO.md` (twelve tested recipes and a table of all optional features with their defaults and switches) and `docs/FAQ.md`.
+- **`features:` line** in the text output of `gate status` and `gate setup --inspect`: which optional policy features are on. The JSON output is unchanged.
+- **`gate verify-audit --chain-only`** checks the hash chain of an unsigned log. Without it, unsigned lines still fail.
+- **Optional `system:` policy block** (`id`, `role`, `risk_tier`, `owner`): descriptive metadata copied to audit receipts and resource attributes.
+
+### Changed
+
+- Every command and option now has a short, plain `--help` text, and commands end with copy-pasteable examples.
+- **`gate init --template mcp-gateway`:** `mcp-destructive-ask` now also matches bare tool names (`delete_user`, `deleteUser`), and the file explains when to use `require_origin` and when an allowlist, with a disabled allowlist rule. Existing policies are not changed.
+- `gate config --help`, `gate setup` and the docs now say that the provider is shared by all optional LLM features, not only the Blind Critic, and which `model` setting wins.
+- `builtin:self-protect` also covers `.cursor/hooks.json`, `.codex/hooks.json`, `.codex/config.toml`, `.agents/hooks.json` and `~/.gemini/config/hooks.json`.
+- The agentgateway recipe pins agentgateway `v1.8.1` instead of `latest`, and `host.docker.internal` now also resolves on Linux.
+- `gate-daemon` claims its port before it starts the app; on a busy port it exits `1` with a one-line message.
+- With OpenTelemetry on and `OTEL_EXPORTER_OTLP_ENDPOINT` set, metrics and decision logs are now exported there as well as spans. Set `OTEL_METRICS_EXPORTER=none` and `OTEL_LOGS_EXPORTER=none` to keep spans only.
+- `SKILL.md` reads its guides from `./references/` when they are there.
+- A top-level `system:` key in `gate.yaml`, previously ignored, is now validated.
+- `gate init` writes `policy_version: "0.3.4"`, and `SKILL.md` links the `v0.3.4` `SPEC.md`. The demo and AgentDojo starter policies still declare `0.3.1`.
+
+### Fixed
+
+- **The agentgateway recipe enforced almost nothing:** it used the `mcp-gateway` template, whose rules matched only `mcp__...` names, while agentgateway sends bare names such as `send_email`. The recipe now ships its own `policy/gate.yaml`, which checks both kinds of names on the arguments alone: a recipient allowlist, a URL allowlist, an amount ceiling and a block on destructive tools. **If you deployed the earlier recipe, switch to this policy.** gate-daemon still sees neither prompts nor tool results behind a gateway.
+- **`gate audit enable` dropped comments:** only the comments at the top of `gate.yaml` survived. Edits now keep every comment and the formatting (`gate.policy_edit`, also used by `gate setup`), and a policy that cannot be edited without side effects, such as `audit: {sign: false}` on one line, is refused.
+
+### Security
+
+- **Shell comment parsing in Wave 1:** a `#` inside a word, as in `echo a#b; rm gate.yaml`, hid the rest of the line from self-protection and from every rule, tagger and exclusion that matches paths in shell commands. Now only a `#` that a shell would treat as a comment is skipped, up to the end of its line. A path split by a backslash-newline is matched too. `cmd_regex` rules always saw the full command.
+
 ## [0.3.3] - 2026-12-30
 
 ### Added

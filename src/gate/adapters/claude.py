@@ -219,6 +219,9 @@ def create_claude_router(
         event = to_gate_event(hook, "post_action")
         text, restore = _output_codec(hook.tool_response)
         result = await scheduler.post_action(event, output_text=text, restore=restore)
+        stopped = scheduler.human_stop(event.session_id)
+        if stopped is not None:  # end the turn: the output was not reviewed (SPEC.md §29.3)
+            return to_pre_tool_response(stopped, allow_mode=allow_mode)
         return to_post_tool_response(result)
 
     @router.post("/user-prompt")

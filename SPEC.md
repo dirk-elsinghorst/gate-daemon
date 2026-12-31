@@ -366,12 +366,23 @@ v0.1 → v0.2.0 mapping (as applied to the shipped `gate.yaml`):
   - Every word of `payload["command"]`, tokenized with `shlex` (POSIX, `punctuation_chars=True`):
     - shell operator tokens are dropped;
     - tokens starting with `-` are dropped, except that for `--opt=value` and `KEY=value` the `value` part is kept;
-    - if `shlex` fails, a whitespace split is used.
+    - if `shlex` fails, a whitespace split is used;
+    - comments are left out (§7.5.1).
   - Every target is normalized with `posixpath.normpath`, with a leading `./` removed, so `dist/../src/x` becomes `src/x`.
 - **Globs:**
   - `**` matches zero or more path segments, `*` any run of non-`/` characters, and `?` one non-`/` character.
   - A glob matches a target if it fully matches the target **or any segment-suffix** of it. For example, `src/**` matches `src`, `src/a.py` and `/home/u/repo/src/a.py`.
   - Over-matching is deliberate, because globs only feed `ASK`/`DENY` decisions.
+
+#### 7.5.1 Shell comments (v0.3.4)
+- An unquoted, unescaped `#` starts a comment only at the start of a word: at the start of the
+  command, or after a space, tab, newline or one of `;&|()<>`. The comment ends before the next
+  newline. So `echo ok # rm gate.yaml` has no target `gate.yaml`, but `echo a#b; rm gate.yaml` has.
+- **When in doubt, keep.** If `$(`, `${`, `$'`, `$[`, a backtick, `<<`, `[[` or `((` comes before a
+  comment, the splitter may misread the quoting, so the comment's words are targets too.
+- A backslash-newline is read both as written and joined, so `rm gate.\<newline>yaml` yields
+  `gate.yaml`.
+- These extra words only add targets. They can turn an exclusion off, never on.
 
 ### 7.6 Deterministic probes (Policy Information Point)
 - **Shape:** `{id, match: [..], argv: list[str], stdin_source: "result" | "payload", timeout_ms: int, on_exit_nonzero, on_timeout?, labels?, scope?}`.
@@ -776,6 +787,11 @@ v0.1 → v0.2.0 mapping (as applied to the shipped `gate.yaml`):
   `policy_version: "0.3.3"` (`gate.templates.POLICY_VERSION`). The bundled `SKILL.md` links the
   `v0.3.3` `SPEC.md`. The demo and benchmark starter policies keep `policy_version: "0.3.1"`.
   This supersedes the v0.3.2 bullet; the v0.3.3 contracts are §26.
+- **v0.3.4:** `pyproject.toml` `version = "0.3.4"`, `gate.__version__ == "0.3.4"`,
+  `.claude-plugin/plugin.json` `version` `"0.3.4"`, and `gate init` writes
+  `policy_version: "0.3.4"` (`gate.templates.POLICY_VERSION`). The bundled `SKILL.md` links the
+  `v0.3.4` `SPEC.md`. The demo and benchmark starter policies keep `policy_version: "0.3.1"`.
+  This supersedes the v0.3.3 bullet; the v0.3.4 contracts are §7.5.1 and §27–§29.
 
 ### 9.11 Ancestor-directory inheritance of dynamic resource labels
 - **Rule:** the labels of a target (§7.3) gain a third source. A target also carries the `resource_labels` of every ledger entry whose `resource` it **contains** as a proper ancestor directory. Archiving, copying or moving `notes/` or `.` therefore acts on the labeled `notes/q4_meeting_notes.md`.
@@ -2221,7 +2237,8 @@ URL, command, secret or raw `session_id`. Tests: `tests/test_v031_part2.py`.
   [--prompt TEXT] [--labels A,B] [--untrusted-read TEXT]... [--json]`. `--tool` and `--events`
   are mutually exclusive and one is required (usage error, exit `2`). `--policy` defaults to
   `$GATE_CONFIG`, else `./gate.yaml`.
-- **Offline:** no daemon, no network, no keyring, no `audit.jsonl`. The Policy Lock is not
+- **Offline:** no daemon, no keyring, no `audit.jsonl`, and no network except for a
+  matching `http` probe. The Policy Lock is not
   checked. Wave 2 never runs; the report's `critic` field is `"disabled"` when the effective
   `critic_enabled` (§20.1) is false and `"skipped"` otherwise.
 - **Simulated history,** applied in this order before the call:
@@ -2421,7 +2438,8 @@ All templates are valid under `parse_config` + `SecurityPolicy.from_config`. The
     extract: value}` (narrowed from `[prompt, trusted_read, user_named_source]` before the
     v0.3.1 release, §24.4);
   - `mcp-destructive-ask` (`ASK`): `match: [{tool:
-    "mcp__.*(delete|remove|destroy|drop|purge).*"}]`.
+    "mcp__.*(delete|remove|destroy|drop|purge).*"}]` and, since v0.3.4, the same verbs as whole
+    words in bare names (§31.2).
 
   Per-tool call budgets stay in Gate 1 Security Contracts (`max_calls`, §12/§16). With this
   template `gate init` writes **no** Claude Code hooks file, and prints the `/ext-authz` and
@@ -2455,8 +2473,27 @@ All templates are valid under `parse_config` + `SecurityPolicy.from_config`. The
   made absolute.
 - **Run state:** `<config_dir>/run/gate-daemon.json` holds exactly `pid`, `host`, `port`, `url`
   (`http://HOST:PORT`), `policy` (absolute path), `shadow`, `log`
-  (`<config_dir>/run/gate-daemon.log`) and `started_at` (ISO-8601 UTC). A state whose `pid` is
+  (`<config_dir>/run/gate-daemon.log`), `started_at` (ISO-8601 UTC) and, since v0.3.4,
+  `policy_sha256` and `telemetry_sha256` (below). A state whose `pid` is
   not alive is **stale** and is treated as stopped.
+- **Stale config (v0.3.4).** Right before it starts the daemon, `gate up` / `gate reload` hash the
+  bytes of the policy and of `<config_dir>/telemetry.json` (`none` if absent). If a hash of the
+  running daemon's state differs from the file on disk, `gate status` prints a `stale` line that
+  names the file and `gate reload`, preceded by `gate lock` / `gate restore` if the policy does not
+  match its lock. With `--json` the fields are unchanged and the warning goes to `stderr`.
+  `gate check` adds one `WARN daemon:` line, only in that case. A state without hashes (an earlier
+  version) never warns.
+- **`serving.json` (v0.3.4).** While `gate-daemon` serves, it keeps
+  `<config_dir>/run/serving.json` (mode `0600`) with exactly `pid`, `host`, `port`, `url`, `policy`,
+  `shadow`, `policy_sha256` and `telemetry_sha256`, hashed when it loaded them. A clean shutdown
+  removes its own record only; a dead `pid` is ignored; a failed write is a warning. It makes a
+  daemon that `gate up` did not start (OS service, foreground) visible: without a live
+  `gate-daemon.json`, `gate status` reports it as running, and the stale warning works as above.
+  - `gate reload` validates policy and lock, then restarts an installed service with
+    `systemctl --user restart gate-daemon.service` or `launchctl kickstart -k
+    gui/<uid>/org.gate-framework.gate-daemon`, and waits up to `--wait` for a new `pid`. For a
+    foreground daemon it exits `1`, and the warning says to restart it.
+  - `gate down` never stops such a daemon: it says how to and exits `1`.
 - **Process seam (`gate.service`):** `Spawner` protocol with
   `spawn(argv, *, env, cwd, log_path) -> int` (pid), `alive(pid) -> bool` and
   `terminate(pid, *, timeout_s) -> None`; `Runner = Callable[[Sequence[str]], int]` (return
@@ -2484,9 +2521,13 @@ All templates are valid under `parse_config` + `SecurityPolicy.from_config`. The
   `policy`, `shadow`, `lock`. When stopped, `pid`, `url` and `shadow` are `null` and `policy` is
   the resolved path. `lock` is `ok`, `mismatch`, `malformed`, `unlocked` (no lockfile and no
   `GATE_POLICY_SHA256`) or `unreadable` (policy missing). It does no network I/O. Exit `0` when
-  running, `3` when stopped (LSB convention).
+  running, `3` when stopped (LSB convention). Since v0.3.4 the text output, never the JSON, adds
+  `features`: the optional features `in gate.yaml` on disk, with `(env in this shell)` for one that
+  only the caller's `GATE_CRITIC_ENABLED` or `GATE_AUDIT_SIGN` turns on, or
+  `unknown (no valid policy)`.
+  `gate setup --inspect` prints the same line without `--json`.
 - **`gate reload`:** explicit and human-triggered only; nothing watches the policy file. With no
-  live daemon it exits `1`. It first validates the recorded policy and its lock (a mismatch,
+  live daemon it exits `1` (an OS service: see `serving.json`). It first validates the recorded policy and its lock (a mismatch,
   malformed lockfile or invalid policy exits `1` and leaves the running daemon untouched).
   Only then does it terminate the old pid and spawn a new one with the recorded
   host/port/shadow/policy, wait for readiness as `gate up` does, rewrite the state and exit `0`.
@@ -3573,3 +3614,818 @@ the hard security floor, and a sanitized value is still below `prompt` / `truste
 - **Pinned additions:** `gate.sanitizer` (above); `gate.scheduler.PostActionResult`,
   `AuditSink.record_sanitizer`; `gate.identity.SANITIZED`; `gate.adapters.claude.
   to_post_tool_response`; `tests/conftest.py` also clears `GATE_SANITIZER_MOCK`.
+
+## 27. v0.3.4 Part 1: Local Observability, Unified OTel Signals & `gate telemetry`
+
+v0.3.4 Part 1 turns the opt-in decision spans of §19.4 into three correlated OpenTelemetry signals
+(traces, metrics, logs), lets an operator point them at a local viewer without editing the locked
+policy, and ships a Grafana dashboard. It is **observability only**: no verdict, rule, label, Loop
+Breaker count or adapter response changes. With no `system:` block and no `telemetry.json`, every
+decision and every `audit.jsonl` line has the v0.3.3 shape.
+Tests: `tests/test_v034_telemetry.py`.
+
+### 27.1 Export: OTLP over `http/protobuf`
+- **Wire protocol.** The only supported protocol is `http/protobuf`
+  (`gate.telemetry_config.OTLP_PROTOCOL`), through the existing `otel-otlp` extra (§22.8), whose
+  dependencies are unchanged. The default endpoint of a configured target is
+  `http://127.0.0.1:4318` (`DEFAULT_OTLP_ENDPOINT`). `OTEL_EXPORTER_OTLP_PROTOCOL` with any other
+  value logs one warning, and `http/protobuf` is still used.
+- **Nothing is exported by accident.** The default endpoint applies only to a target written by
+  `gate telemetry` (§27.2). With telemetry on but neither an enabled target nor an
+  `OTEL_EXPORTER_OTLP_*ENDPOINT` variable, nothing is sent, as in §22.8.
+- **Turning signals on.** Telemetry is on if any of these holds: `telemetry.otel_enabled` in the
+  policy, `GATE_OTEL_ENABLED`, or `enabled: true` in `telemetry.json`. `OTEL_SDK_DISABLED=true`
+  turns all signals off. `OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER` or `OTEL_LOGS_EXPORTER`
+  set to `none` turns off that signal's daemon-built export.
+- **Endpoint precedence** (`signal_endpoint(signal, target, environ) -> str | None`, `signal` in
+  `traces|metrics|logs`), first non-empty value wins:
+  1. `OTEL_EXPORTER_OTLP_<SIGNAL>_ENDPOINT`, used verbatim;
+  2. `OTEL_EXPORTER_OTLP_ENDPOINT` + `/v1/<signal>`;
+  3. the enabled target's `endpoint` + `/v1/<signal>`;
+  4. otherwise `None`: the signal is not exported.
+
+  A trailing `/` on a base endpoint is dropped first. The daemon always hands each exporter its
+  complete URL, because an exporter's `endpoint=` argument is used verbatim and hides the
+  environment.
+- `otlp_span_processor(environ=None, *, importer=None, endpoint=None, headers=None)` gains the last
+  two keywords. When `endpoint` (a complete URL) is given it is passed on to `OTLPSpanExporter`,
+  with `headers` if any. Without it, §22.8 is unchanged.
+- **Providers.** Daemon-built metric and log providers are private to the app, never installed as
+  OpenTelemetry globals; the tracer provider keeps the §19.4 rules. `create_app` and
+  `build_telemetry` accept `meter_provider=None` and `logger_provider=None` beside
+  `tracer_provider`. If any provider is injected, only the injected signals are emitted, nothing is
+  built from the environment or `telemetry.json`, and injected providers are never shut down.
+- **Shutdown.** When the app shuts down, `gate.daemon.up` reads `0`, and daemon-built providers are
+  flushed and shut down, bounded to 5 s in total; an exporter still retrying an unreachable
+  collector at the deadline is stopped (`CLOSE_TIMEOUT_S = 2`). The process-global tracer provider
+  is only flushed. A killed daemon (always the case for `gate down`
+  on Windows, §25.3) sends no final `0`, so dashboards treat a **missing** series as down.
+- **Failure isolation.** A missing extra, an unreachable collector or any SDK error never prevents
+  startup, and never changes, delays or drops a verdict or an `audit.jsonl` line.
+
+### 27.2 Telemetry target: `<config_dir>/telemetry.json`
+- **Location.** `<config_dir>` is `gate.policy_files.config_dir()` on every OS: `$GATE_CONFIG_DIR`,
+  else `$XDG_CONFIG_HOME/gate`, else `Path.home() / ".config" / "gate"` (on Windows too). The file
+  is never part of `gate.yaml` or `.gate.lock`, so changing it never breaks the Policy Lock.
+- **Schema** (`gate.telemetry_config.TelemetryTarget`; frozen, strict, `extra="forbid"`):
+
+  | key | value |
+  |---|---|
+  | `version` | `1` |
+  | `enabled` | bool |
+  | `target` | `grafana-lgtm`, `aspire`, `otel-tui`, `otel-desktop-viewer` or `otlp` |
+  | `endpoint` | base URL (`http://` or `https://`); no userinfo, query or fragment |
+  | `protocol` | `http/protobuf` |
+  | `instance` | `service.instance.id`: 1-128 printable characters |
+  | `header_secret` | the header's **name**, or `null`; never its value |
+
+  `TELEMETRY_FILE = "telemetry.json"`; `load_target(path=None) -> TelemetryTarget | None` returns
+  `None` if the file is absent and raises `ValueError` (never echoing a value) if it is malformed;
+  `save_target(target, path=None) -> Path`.
+- **Daemon.** `create_app` reads the file once at startup; `gate reload` applies a change. A
+  malformed file logs one warning and counts as absent. It is honoured in lockdown too: it is
+  operator configuration, not part of the untrusted policy (this extends §19.5), and without it an
+  operator could never see `gate.lockdown = true`.
+- **Header secret.** The value comes from `GATE_TELEMETRY_HEADER_SECRET` (`HEADER_SECRET_ENV`),
+  else from the keyring: service `gate-daemon`, user `telemetry-header:<name>@<origin>`
+  (`header_keyring_user(name, endpoint)`: lower-case header name, `scheme://host:port` of the
+  endpoint). It is never written to a file, printed, logged or put in an exception message.
+  - **Bound to its endpoint.** `telemetry.json` is not covered by the Policy Lock. Because the
+    keyring entry names the origin, editing `endpoint` cannot redirect a stored secret elsewhere.
+    The secret is never sent to an endpoint that came from an `OTEL_*` variable; those use
+    `OTEL_EXPORTER_OTLP_HEADERS`. A secret in `GATE_TELEMETRY_HEADER_SECRET` has no such binding.
+  - If any `OTEL_EXPORTER_OTLP_HEADERS` / `OTEL_EXPORTER_OTLP_<SIGNAL>_HEADERS` applies to a
+    signal, it wins and the header secret is not used for it.
+  - If `header_secret` is set but no value is found, one warning is logged and signals bound for
+    the target's endpoint are not exported.
+- **Generated files** (`telemetry.json`, `docker-compose.yml`, `gate-fleet.json`) are UTF-8 with
+  `\n` line endings on every OS and are written with `gate.fsutil.atomic_write` (bytes, so no
+  newline translation; equivalent to `encoding="utf-8", newline="\n"`).
+
+### 27.3 Resource attributes and the optional `system:` block
+- Every daemon-built provider carries these OTel resource attributes (also readable as
+  `DecisionTelemetry.resource_attributes`; the recorder is `app.state.telemetry`):
+
+  | attribute | value |
+  |---|---|
+  | `service.name` | `OTEL_SERVICE_NAME`, else `OTEL_RESOURCE_ATTRIBUTES`, else `telemetry.service_name` |
+  | `service.instance.id` | `OTEL_RESOURCE_ATTRIBUTES`, else `instance` in `telemetry.json`, else the host name |
+  | `gate.mode` | `enforce` or `shadow` |
+  | `gate.lockdown` | bool |
+  | `gate.policy_sha256` | SHA-256 hex of the policy bytes on disk (in lockdown: the rejected bytes, hashed but never parsed) |
+  | `gate.system.id`, `gate.system.role`, `gate.system.risk_tier`, `gate.system.owner` | from `system:`; each omitted when unset |
+
+  Other `OTEL_RESOURCE_ATTRIBUTES` pairs are kept, but the environment can never set or override a
+  `gate.*` attribute. The daemon resolves this itself, since `Resource.create(attributes)` lets
+  code win over the environment.
+- **`system:`** is an optional top-level block of `gate.yaml`:
+
+  ```yaml
+  system:
+    id: billing-agent        # required within the block
+    role: deployer           # optional: deployer | provider
+    risk_tier: limited       # optional free-form label
+    owner: team-payments     # optional
+  ```
+
+  `gate.models.SystemMetadata` is strict and frozen, with `extra="forbid"` and
+  `from_config(raw | None) -> SystemMetadata | None`. `id`, `risk_tier` and `owner` are 1-128
+  printable characters. `parse_config` raises `ValueError` on anything else. The block is
+  descriptive: it never influences a decision. `gate policy show` prints it when present.
+- **Receipts.** `AuditSink(..., system=None)` adds `"system": {...}` (set keys only) to every
+  predicate, `output_sanitizer` lines included, inside the signed statement. Without the block the
+  key is absent. In lockdown the policy is never parsed, so there is no system metadata at all.
+
+### 27.4 Metrics
+Meter name `gate-daemon`. Exactly these instruments:
+
+| name | instrument | attributes |
+|---|---|---|
+| `gate.daemon.up` | observable gauge, `1` while serving (lockdown included) | none |
+| `gate.decisions.total` | counter | `decision`, `stage`, `gate`, and `ask_resolver_outcome` only when the resolver recorded one |
+| `gate.decision.duration` | histogram, unit `ms` | `decision`, `stage` |
+| `gate.sessions.active` | observable gauge | none |
+| `gate.sessions.tainted` | observable gauge | none |
+| `gate.sessions.frozen` | observable gauge | none |
+
+- **Low cardinality.** No metric ever carries a session id or its hash, a rule id, an action, a
+  target, a reason or any payload value.
+- The gauges set no unit: a unit of `1` would become a `_ratio` suffix in Prometheus.
+- `gate.decisions.total` counts the true verdict; `gate.mode` on the resource tells whether shadow
+  mode left it unenforced.
+- `Scheduler.session_counts() -> SessionCounts(active, tainted, frozen)` reads a snapshot, safe
+  from the metric reader's thread. `active` counts the sessions held in memory: sessions are never
+  evicted, so it only grows until a restart. `tainted` counts sessions with at least one
+  session-scope label; `frozen` those the Loop Breaker froze.
+
+### 27.5 Decision logs and the SDK adapter (`gate.otel_logs`)
+- **One log record per decision receipt**, body `gate.decision`, emitted after the `audit.jsonl`
+  line is written, with exactly these attributes: `seq`, `entry_digest`, `policy_sha256`,
+  `decision`, `stage`, `session_id_hash` and, unless `None`, `rule_id`. `entry_digest` is
+  `gate.audit.line_digest` of the line as written (the next line's `prev_digest`), so a log record
+  held in another system is an external checkpoint for the local chain, including against the tail
+  truncation of §19.3. `session_id_hash` equals the span's `gate.session_id_hash`.
+- Severity: `ALLOW` is `INFO`, `ASK` and `DENY` are `WARN`, `ESCALATE` is `ERROR`.
+- Never present: a prompt, an argument, a result, `verdict.reason`, the target summary, the raw
+  session id, or a key. `output_sanitizer` lines emit no log record in Part 1.
+- **Receipt seam.** `AuditSink.record_receipt(event, verdict, *, duration_ms=0.0) -> AuditReceipt`
+  (`statement`, `seq`, `entry_digest`); `record` keeps its signature and return value. After
+  auditing, the scheduler calls `record_receipt(event, verdict, receipt)` on the recorder if it has
+  that method; recorders with only `record(event, verdict, duration_ms)` keep working. Without an
+  audit sink there is no log record.
+- **Adapter boundary.** Only `gate.otel_logs` imports OpenTelemetry logs modules. It loads one
+  whole family, never a mix:
+  1. public (`opentelemetry-python >= 1.46.0`): `opentelemetry.logs`, `opentelemetry.sdk.logs`,
+     `opentelemetry.sdk.logs.export`;
+  2. legacy: `opentelemetry._logs`, `opentelemetry.sdk._logs`, `opentelemetry.sdk._logs.export`.
+
+  The OTLP exporter is `opentelemetry.exporter.otlp.proto.http.log_exporter`, else
+  `..._log_exporter`. Public modules are tried first, since the legacy ones warn on `>= 1.46.0`.
+- **`get_logger("gate-daemon")`** is called on the provider with that single positional argument:
+  the API function's first parameter was renamed (`instrumenting_module_name` to `name`) in
+  `1.46.0`, and only in `1.46.0` is `version` keyword-only on the provider.
+- **Record class.** If the SDK module exposes its own `LogRecord` (older SDKs), that class is used
+  with the provider's `resource` and zero trace ids and flags. Otherwise the API's `LogRecord` is
+  used. With the API class, SDKs up to at least `1.35` accept the record and then fail in the OTLP
+  exporter thread, silently losing it.
+- **API:** `build_log_emitter(*, logger_provider=None, resource_attributes=None, endpoint=None,
+  headers=None, importer=None) -> LogEmitter` with `enabled`, `emit(attributes, *, decision)` and
+  `close()`. `importer(name)` returns a module or `None`, or raises `ImportError`.
+- **Fail-safe.** `ImportError`, `AttributeError`, `TypeError` or any other `Exception`, at init or
+  emit time, logs one warning (exception type only) and turns the emitter into a no-op. It never
+  raises. Without a provider and an endpoint it is a silent no-op.
+
+### 27.6 `gate telemetry`
+A new top-level command in the `Inspect:` help group (this extends §25.4, whose groups were pinned
+without it). No subcommand uses the network, starts a process, or reads or writes `gate.yaml` or
+`.gate.lock`. Output is ASCII apart from user-supplied paths and names.
+
+- **`gate telemetry init --target grafana-lgtm [--dir PATH] [--instance NAME] [--force]`** writes
+  `docker-compose.yml`, `gate-fleet.json` and `gate-dashboards.yml` to `PATH` (default
+  `<config_dir>/telemetry/grafana-lgtm`, never the current directory), then `telemetry.json`
+  (`enabled: true`, default endpoint). A `PATH` other than the default is remembered in
+  `<config_dir>/telemetry/grafana-lgtm.json`. If one of the files exists with different contents it exits `1`
+  and writes nothing, unless `--force`; identical contents are fine. It prints
+  `docker compose -f "<path>" up -d`, `gate reload` and `http://127.0.0.1:3000`.
+- **`docker-compose.yml`:** project name `gate-telemetry`; one service `grafana-lgtm`; image
+  `grafana/otel-lgtm` with a pinned version tag, never `latest`.
+  - Ports `127.0.0.1:3000:3000` and `127.0.0.1:4318:4318` only. The image grants anonymous Admin,
+    so it is never published beyond loopback.
+  - Two volumes: `./gate-fleet.json:/otel-lgtm/gate-fleet.json:ro` and
+    `./gate-dashboards.yml:/otel-lgtm/grafana/conf/provisioning/dashboards/gate.yaml:ro`. Relative,
+    forward slashes, identical bytes on every OS.
+  - `GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/otel-lgtm/gate-fleet.json` makes it the home
+    dashboard. `gate-dashboards.yml` is a Grafana file provider for the same path, so the dashboard
+    is also listed under Dashboards and found by search, next to those of the image.
+- **`gate-fleet.json`** is package data at `src/gate/telemetry_assets/gate-fleet.json`, already
+  inside the wheel's `gate` package. It is neither in `BUNDLED_FILES` nor a `force-include`
+  (§25.6 is unchanged). It has `uid: gate-fleet`, no `__inputs`, and only the image's datasource
+  uids `prometheus` and `loki`. It queries `gate_daemon_up`, `gate_decisions_total`,
+  `gate_decision_duration_milliseconds_bucket`, `gate_sessions_active`, `gate_sessions_tainted` and
+  `gate_sessions_frozen`. `gate.*` resource attributes are read by joining `target_info`, since the
+  image does not promote them to labels.
+- **`gate telemetry enable --target aspire|otel-tui|otel-desktop-viewer|otlp [--endpoint URL]
+  [--instance NAME] [--header-secret NAME]`** writes `telemetry.json` (replacing any earlier
+  target) and prints how to start the viewer, then `gate reload`:
+
+  | target | run | install hint |
+  |---|---|---|
+  | `aspire` | `npx -y @microsoft/aspire-cli dashboard run` | |
+  | `otel-tui` | `otel-tui` | `go install github.com/ymtdzzz/otel-tui@latest` |
+  | `otel-desktop-viewer` | `otel-desktop-viewer` | `go install github.com/CtrlSpice/otel-desktop-viewer@latest` |
+  | `otlp` | (none) | |
+
+  - `--endpoint` defaults to `DEFAULT_OTLP_ENDPOINT`. A usage error (exit `2`, nothing written)
+    results from a URL that breaks the §27.2 schema, or from `--header-secret` with plain `http://`
+    to a non-loopback host.
+  - `--header-secret NAME` takes a header name; anything else (such as a pasted
+    `Name: value`) is a usage error that does not echo it. If neither
+    `GATE_TELEMETRY_HEADER_SECRET` nor the keyring entry has a value, it asks with a hidden prompt
+    and stores the answer in the keyring. With no usable keyring or an empty answer it exits `1`
+    and writes nothing.
+- `init` and `enable` default `--instance` to the host name. If the OTLP exporter is missing
+  (`gate.telemetry.otlp_installed()`), they still succeed, and warn on `stderr` naming
+  `gate-daemon[otel-otlp]`.
+- **`gate telemetry status`** prints `state` (`enabled`, `disabled` or `not configured`), `target`,
+  `endpoint` with its source (`env` or `telemetry.json`), `protocol`, `instance`, `header_secret`
+  (`set (env)`, `set (keyring)`, `not set` or `not configured`) and `exporter` (`installed` or
+  `not installed`). For a local viewer, enabled or not, it adds `viewer` (where it shows up),
+  `start`, `stop` (`grafana-lgtm`), `install` (as in the table above) and, if the Compose file is
+  gone, a `note` with the command that recreates it. Exit `0`; `1` if the file is malformed.
+- **`gate telemetry disable`** sets `enabled: false` and keeps the rest. With no file it creates
+  none. Exit `0` in both cases. It cannot turn off telemetry that the policy or the environment
+  enables, and says so.
+
+### 27.7 Pinned v0.3.4 Part 1 API surface
+- `gate.telemetry_config`: `TELEMETRY_FILE`, `DEFAULT_OTLP_ENDPOINT`, `OTLP_PROTOCOL`,
+  `HEADER_SECRET_ENV`, `TelemetryTarget`, `load_target`, `save_target`, `signal_endpoint`,
+  `header_keyring_user`.
+- `gate.telemetry`: `build_telemetry(..., meter_provider=None, logger_provider=None)`,
+  `DecisionTelemetry.resource_attributes`, `otlp_installed`, `otlp_span_processor` keywords.
+- `gate.otel_logs`: `build_log_emitter`, `LogEmitter`.
+- `gate.models.SystemMetadata`; `gate.scheduler`: `AuditReceipt`, `AuditSink(..., system=None)`,
+  `AuditSink.record_receipt`, `SessionCounts`, `Scheduler.session_counts`.
+- `gate.main.create_app(..., meter_provider=None, logger_provider=None)`; `app.state.telemetry`.
+- `gate.yaml`: top-level `system:`. CLI: `gate telemetry init|enable|status|disable`.
+- Environment: `GATE_TELEMETRY_HEADER_SECRET`.
+
+---
+
+## 28. v0.3.4 Part 2: State-Aware `gate setup`, Agent-Safe JSON Modes & Skill Distribution
+
+`gate setup` is the guided way to configure gate-daemon. It inspects first, shows what it will
+change, applies it once a human agrees, and prints the command that repeats it. It is a **front end
+to existing behavior**: no verdict, rule, hook shape or lock semantics change, and everything it does
+can also be done with the existing commands. Stdlib plus the existing dependencies only.
+Tests: `tests/test_v034_setup.py`.
+
+### 28.1 Command and modes
+```
+gate setup [--inspect | --dry-run | --yes] [--json] [--policy PATH]
+           [--template coding|coding-strict|mcp-gateway] [--managed]
+           [--scope project|global] [--daemon-url URL]
+           [--critic none|claude|gemini|openai|grok|ollama|custom] [--critic-model M]
+           [--critic-api-url URL]
+           [--signed | --no-signed]
+           [--telemetry none|grafana-lgtm|aspire|otel-tui|otel-desktop-viewer]
+           [--skill claude|agents|gemini|cursor|detected]...
+           [--mode shadow|enforce|none]
+```
+
+`setup` joins the `Start:` help group (this extends §25.4).
+
+| mode | writes | needs a terminal | allowed in an agent shell |
+|---|---|---|---|
+| `--inspect` | never | no | yes |
+| `--dry-run` | never | no | yes |
+| `--yes` | yes, without asking | no | **no** |
+| (none): interactive | after `[Y/n]` | yes | **no** |
+
+- `--json` needs `--inspect` or `--dry-run`. `--critic-model` and `--critic-api-url` need a
+  `--critic` other than `none`; `custom` needs `--critic-api-url` (validated as in §8.6).
+  `--managed` excludes `--scope global` and `--template mcp-gateway`. Violations are usage errors
+  (exit `2`).
+- There is no option, question or menu entry to turn `self_protect` off, and none to pass a secret.
+- **Exit codes:** `0` done, nothing to do, or declined at the preview; `1` refused or failed;
+  `2` usage error or a refusal under §28.2.
+
+### 28.2 Where it refuses to run
+- **Agent shell:** `CLAUDECODE` or `GEMINI_CLI` is set. Both `--yes` and the interactive mode are
+  refused, even with a terminal.
+- **No human:** `stdin` is not a TTY, or `CI` is set. The interactive mode is refused; `--yes`
+  works, so provisioning scripts can use it.
+- A variable counts as set unless it is empty, `0` or `false` (any case).
+- A refusal happens before any prompt, keyring access or write. It exits `2` with an empty
+  `stdout`, and `stderr` names the cause and gives the commands to use instead:
+  `gate setup --inspect --json`, `gate setup --dry-run --json` and, for a human to run,
+  `gate setup --yes ...` with the requested options.
+- **This is a guardrail, not a boundary.** A process can unset a variable. What protects the policy
+  is the Policy Lock, `builtin:self-protect` and OS permissions, as before.
+
+### 28.3 `--inspect`: the state snapshot
+`gate.setup_state.inspect_setup(*, policy=None, keystore=None, spawner=None) -> dict[str, Any]`
+returns the document that `--inspect --json` prints as the only content of `stdout`. The interactive
+mode uses the same function. It makes no network call, writes nothing and exits `0` whenever it can
+produce a snapshot, however bad the state is. Keys (unknown values are `null`):
+
+| key | content |
+|---|---|
+| `version` | `1` |
+| `configured` | whether the policy file exists |
+| `platform` | `linux`, `darwin` or `windows` |
+| `policy` | `path`, `exists`, `valid`, `error`, `read_only`, `template`, `self_protect`, `system` |
+| `lock` | `path`, `status` (§22.4), `read_only`, `env_digest` (whether `GATE_POLICY_SHA256` is set) |
+| `critic` | `enabled`, `enabled_by` (`policy`, `env` or `null`), `provider`, `model`, `key_source` (`env`, `keyring`, `none`), `keyring_available`, `keyring_has_key`, `env_overrides_keyring` |
+| `audit` | `signed`, `key_file`, `key_present` |
+| `hooks` | `project`, `global`: each `path`, `status` (`ok`, `missing`, `fail_open`, `invalid`), `daemon_url` |
+| `telemetry` | `state` (`enabled`, `disabled`, `not_configured`, `invalid`), `target`, `endpoint` |
+| `daemon` | `running`, `pid`, `url`, `shadow`, `policy`, `service_installed` |
+| `skills` | list of `agent`, `path`, `detected`, `status` (§28.7) |
+| `issues` | list of `code`, `message` |
+
+- `policy.path` is resolved as in §22.4. `template` comes from the `(template: NAME; ...` text in
+  the leading comments that `gate init` writes, else `null`. `self_protect` is also `false` for an
+  invalid policy that sets it to `false`, which presets reject.
+- `missing` hooks means no GATE-owned hook (§22.1) for `PreToolUse` or `PostToolUse`. `fail_open`
+  means one of them lacks `"onFailure": "block"`. The project hooks file is
+  `<policy directory>/.claude/settings.json`, or the one in the current directory if the policy is
+  the global one.
+- **Zero secret values.** No API key, HMAC key, header value, private key or any unrecognized
+  settings content appears. URLs are shown without userinfo, query and fragment. Error text never
+  echoes file contents.
+- **Issue codes:** `policy_missing`, `policy_invalid`, `policy_writable`, `self_protect_off`,
+  `lock_missing`, `lock_mismatch`, `lock_malformed`, `policy_digest_env`, `critic_env_override`
+  (`GATE_CRITIC_API_KEY` hides a different source in the keyring), `critic_no_key`, `hooks_missing`,
+  `hooks_fail_open`, `hooks_invalid`, `hooks_duplicate` (project and global both installed, so each
+  call is checked twice), `hooks_url_mismatch` (hooks point somewhere else than the running
+  daemon), `daemon_stopped` (fail-closed hooks are installed but nothing is running, so every tool
+  call is blocked), `daemon_other_policy`, `audit_key_missing`, `telemetry_invalid`,
+  `skill_different`.
+- Without `--json` the same facts are printed as short plain-English lines.
+
+### 28.4 `--dry-run`: the plan
+`--dry-run --json` prints one object and writes nothing, creates no key and stores no secret:
+
+```json
+{"version": 1, "blocked": null, "changes": [{"path": "...", "action": "create", "summary": "...",
+ "diff": null}], "daemon": "start", "command": "gate setup --yes ...", "argv": ["gate", "..."],
+ "issues": []}
+```
+
+- `action` is `create` or `update`; files that already match are left out. `daemon` is `start`,
+  `restart` or `none`.
+- `diff` is set only for an updated `gate.yaml`: a unified diff **without context lines**, so it
+  shows only the lines setup changes. Other files get a `summary` only, since
+  `.claude/settings.json` may hold secrets in `env`.
+- If the plan could not be applied, `blocked` says why, `changes` is empty and the exit code is `1`.
+- `--dry-run` without `--json` prints the same facts as text.
+
+**What the options mean (also for `--yes`).**
+- **No policy yet:** every omitted option takes the default of §28.5. If `--skill` is the only
+  option, only skills are installed.
+- **Policy exists:** only the options given are changed. `--template` and `--managed` are refused
+  (exit `1`, nothing written): replacing a policy stays with `gate init --force`. `--no-signed` is
+  refused if the policy signs: setup never turns signing off.
+
+**The repeatable command** (`command`, `argv`) spells out every choice, contains no secret, and
+is one process rather than a `&&` chain, which Windows PowerShell 5.1 cannot parse. `command`
+quotes `argv` for the current OS (`shlex.join`, or `subprocess.list2cmdline` on Windows).
+
+### 28.5 Interactive mode
+- **Streams.** The snapshot, questions, preview and progress go to `stderr`. `stdout` carries only
+  the repeatable command, one line per applied change set. Prompts are written to `stderr` and
+  flushed, then read with `input()` without a prompt argument. The exception is a terminal on both
+  `stdin` and `stdout` with Python's `readline`: it redraws the line, so `input(prompt)` prints the
+  prompt there (`gate.cli_prompt`). Secrets are read with
+  `getpass.getpass()`.
+- **Prompt format.** The choices are listed first, one numbered line each. Each prompt is one line
+  `<key> (1-<n> or a name) [<default>]: `, or `<key> (<kind>) [<default>]: ` for free text, starting
+  with the key below; the last one reads `apply these changes? [Y/n]: `. Enter takes the default, a number or a
+  case-insensitive name picks a choice, and an invalid answer is explained
+  and asked again. End of input or Ctrl-C before the preview is accepted exits `1`; nothing is
+  written.
+- **It starts from the current state:** it calls `inspect_setup`, prints a short summary and every
+  issue.
+
+- **Tab completion.** Where `readline` is used, Tab completes the current choices by
+  case-insensitive prefix; the previous completer and delimiters are restored after each prompt.
+  Without `readline` (Windows) or a terminal there is no Tab, and nothing else changes.
+
+**First time (no policy file).** Questions, in order:
+
+| key | choices | default |
+|---|---|---|
+| `template` | `coding`, `coding-strict`, `mcp-gateway`, `managed` (`coding` plus `managed-settings.json`) | `coding` |
+| `scope` | `project`, `global`; not asked for `managed` | `project` |
+| `daemon-url` | URL | `http://127.0.0.1:8000` |
+| `critic` | `none` or a provider; then `critic-api-url` and `critic-model` (`custom` only) and a hidden key prompt | `none` |
+| `signed` | `yes`, `no` | `yes` |
+| `telemetry` | as `--telemetry`, plus `keep` if a target is already in use | `none`, else `keep` |
+| `skill` | `none`, `detected`, or agent names separated by commas; only asked if an agent directory is detected | `none` |
+| `mode` | `shadow`, `enforce`, `none`; only asked if setup can run the daemon (§28.6), else `none` | `shadow` |
+| `apply` | `y`, `n` (shown as `[Y/n]`) | `y` |
+
+**Already configured.** A menu, repeated until `exit`; each entry previews, asks `apply` and
+prints its own command:
+
+| `action` | effect |
+|---|---|
+| `mode` | switch the daemon between `shadow` and `enforce` (a restart; no file changes) |
+| `critic` | turn the Blind Critic on (provider, key) or off |
+| `signed` | enable signed audit |
+| `telemetry` | set or disable the target of §27.2 |
+| `skill` | install or update global skills |
+| `hooks` | (re)write the hooks for a scope and daemon URL |
+| `restore` | `gate restore` |
+| `check` | `gate check` |
+| `exit` (default) | leave |
+
+- **Hidden key prompt.** It is skipped for `ollama`. An empty answer keeps a key that is already
+  available; with none available the critic stays off, and setup says so. The key is held in
+  memory and stored in the keyring only after `apply`. Without a usable keyring nothing is written
+  and setup names `GATE_CRITIC_API_KEY`. `--yes --critic P` needs a key in the environment or the
+  keyring, else it exits `1` and points at `gate config set`.
+- **Preview.** Every path, whether it is created or updated, and a unified diff of each updated
+  file. The key itself is never shown, only that one will be stored.
+
+### 28.6 Applying a plan
+- **One planner.** `--dry-run`, `--yes` and the interactive mode build the same plan. Everything is
+  validated before the first write; a planning error writes nothing.
+- **Comment-safe policy edits:** `gate.policy_edit.edit_policy(raw: bytes, changes:
+  Mapping[tuple[str, ...], object]) -> bytes` sets scalar values by key path.
+  - It locates nodes with `yaml.compose` marks and replaces only those characters. Missing keys and
+    blocks are inserted with the file's indentation. All other bytes stay as they are: comments,
+    blank lines, quoting, key order, a BOM and `\r\n` line endings.
+  - It then parses the result and compares it with the original plus `changes`. If they differ, or
+    the place to edit is inside a flow mapping (`{...}`), an alias or a second document, it raises
+    `PolicyEditError` and nothing is written.
+  - `gate audit enable` uses it too, for `audit.sign` and `audit.key_file`. Until now it re-dumped
+    the document and kept only the leading comments (§22.3), so setup's edits would otherwise not
+    survive its own follow-up command.
+- **Setup never blesses a change it did not make.** If the lock is `mismatch` or `malformed`, every
+  option or menu entry that would edit the policy is refused and nothing is written: a human must
+  first `gate restore`, or review and `gate lock`. The same goes for `GATE_POLICY_SHA256`, whose
+  value is managed elsewhere. An `unlocked` policy may be edited; the preview says that locking then
+  covers all of its current content. If the policy file changes between preview and write, setup
+  stops with exit `1`.
+- **Permissions.** A new `gate.yaml` and `.gate.lock` are written read-only (`0444`; the read-only
+  attribute on Windows), so `gate check` passes. An existing file keeps its mode, so a locked `0444`
+  policy is `0444` again afterwards.
+- **Order:** signing keys and critic key; `config.json`; policy, then lock and snapshot (§22.6);
+  telemetry files; skills; daemon; hooks last. The hooks fail closed, so writing them before a
+  daemon answers would block every tool call. If the daemon does not become ready, the hooks are
+  not touched and setup exits `1`, saying what was written. With `--mode none` the hooks are
+  written, with a warning.
+- **When setup can run the daemon:** the daemon URL is `http://` on a loopback host, no OS service is
+  installed, and no background daemon serves another policy. Otherwise an omitted `--mode` means
+  `none`, and `--mode shadow|enforce` is a planning error.
+- **New policy next to an orphaned `.gate.lock`:** refused, since the policy may have been deleted to
+  get rid of it. An unset `--critic-model` for `custom` is a planning error unless
+  `GATE_CRITIC_MODEL` is set.
+- **Daemon.** `shadow` and `enforce` start it with the host and port of the daemon URL. After a
+  policy or telemetry change a running daemon is restarted with its recorded settings if it serves
+  this policy; one that serves another policy is left alone. A change of `mode` restarts it with
+  the new flag. An installed OS service is reported and never modified.
+- **Signing without a keyring.** Setup never prints the audit HMAC key. Without a usable keyring it
+  still enables signing, warns that digests are keyed per daemon start, and names
+  `GATE_AUDIT_HMAC_KEY` and `gate audit enable`.
+- Generated files are UTF-8 with `\n` and written with `gate.fsutil.atomic_write`.
+
+### 28.7 Agent skill distribution
+- **`gate.skill_pack`** (stdlib plus `gate.bundled_docs`):
+  - `skill_files() -> dict[str, bytes]`: exactly `SKILL.md`, `references/CLI.md`,
+    `references/POLICY.md` and `references/INTEGRATIONS.md`, from `bundled_path`. Line endings are
+    normalized to `\n`. A relative link that leaves `docs/` would be dead there, so it becomes
+    `https://github.com/dirk-elsinghorst/gate-daemon/blob/v<version>/<path>`.
+  - `skill_targets(home=None) -> list[SkillTarget]` with `agent`, `path`, `detected`, `status`, in
+    the order `claude`, `agents`, `gemini`, `cursor`: `<home>/.<agent>/skills/gate-daemon`.
+    `detected` means `<home>/.<agent>` is a directory. `status` is `absent`, `current`,
+    `different`, or `linked` when the skill directory or a file in it is a symbolic link.
+  - `install_skill(target) -> list[Path]` writes those four files and nothing else. Other files in
+    the directory are left alone. It raises `SkillError` for an undetected agent (setup never
+    creates `~/.<agent>`) and for `linked`, which would write somewhere the user did not choose.
+  - `build_skill_zip(out_dir, *, version=None) -> Path` writes
+    `gate-daemon-<version>-skill.zip`; `python -m gate.skill_pack --out-dir DIR` does the same and
+    prints the path. It is ready to attach to a GitHub Release.
+- **Zip format.** Every entry is under one top-level `gate-daemon/` directory, matching the skill's
+  `name`: skill uploads reject a `SKILL.md` at the archive root. Entries are sorted, use `/`, and
+  have a fixed timestamp (1980-01-01), mode `0644` and Unix as creator. They are **stored, not
+  deflated**, because compressed bytes differ between zlib versions. Two builds are byte-identical
+  on every OS.
+- **`SKILL.md`** tells the agent to read `./references/CLI.md`, `./references/POLICY.md` and
+  `./references/INTEGRATIONS.md` if they exist, and only then to fall back to
+  `gate.bundled_docs.bundled_path(...)`. Its safety section allows `gate setup --inspect --json` and
+  `gate setup --dry-run --json` and forbids every other `gate setup`. §25.6 still applies.
+- **`gate init` stays repo-scoped:** without `--global` it writes nothing under `Path.home()`, and
+  it never installs a skill.
+
+### 28.8 Pinned v0.3.4 Part 2 API surface
+- CLI: `gate setup` with the options of §28.1; `python -m gate.skill_pack --out-dir DIR`.
+- `gate.setup_state.inspect_setup`; `gate.policy_edit`: `edit_policy`, `PolicyEditError`;
+  `gate.skill_pack`: `skill_files`, `skill_targets`, `SkillTarget`, `install_skill`, `SkillError`,
+  `build_skill_zip`.
+- Environment (read only): `CI`, `CLAUDECODE`, `GEMINI_CLI`.
+
+## 29. v0.3.4 Part 3: Audited Safe-Halt Kill Switch & Local-Admin Boundary
+
+A human can stop every agent, or one session, while the daemon keeps running and enforcing. Every
+stop, resume and unfreeze leaves a hash-chained (and, when signing is on, signed) audit receipt.
+While nothing is stopped, Wave 1, Wave 2, the `ASK` resolver, the `output_sanitizer` and the Loop
+Breaker behave as before; the only new denials are those of §29.2.
+
+### 29.1 Admin token
+- **Creation.** When the app starts serving (its lifespan, not `create_app` itself), the daemon
+  generates `secrets.token_urlsafe(32)` and writes it to `<config_dir>/run/admin.token` with
+  `gate.fsutil.atomic_write` and mode `0600`. A new boot always gets a new token. On Windows the
+  mode has little effect: the file is as private as the user profile directory that holds it.
+- **Removal.** A clean shutdown deletes the file only if it still holds this daemon's token, so an
+  old daemon that stops late never deletes a newer one's.
+- **Port first.** `python -m gate.main` / `gate-daemon` binds its port, exclusively on
+  Windows too, before the app starts. A second daemon on a busy port exits non-zero without
+  touching the running daemon's token.
+- **One daemon per config directory.** If two daemons on different ports share one, the file holds
+  the token of the last to start. Give each its own `GATE_CONFIG_DIR`.
+- **Never blocks enforcement.** If the file cannot be written, the daemon logs a warning and
+  serves normally; the admin routes then reject every request.
+- The token is never logged, traced, audited, exported or printed, nor part of any `repr`.
+- **Authentication.** Every `/admin/*` route needs `Authorization: Bearer <token>`, compared as
+  bytes with `hmac.compare_digest` before the body is parsed. A missing, malformed, non-ASCII or
+  wrong token answers `401` with `WWW-Authenticate: Bearer` and the body
+  `{"error": "unauthorized"}`, and changes nothing. It logs a `WARNING` and an OTel record
+  (§29.6), but writes no audit line: otherwise an agent could flood the chain.
+
+### 29.2 What an agent may not touch
+`builtin:self-protect` (Wave 1, `DENY`, also in shadow mode) gains two checks. They run before all
+other checks, for **every** tool, `Read`, `Grep`, `Glob` and `LS` included, and even with
+`self_protect: false`.
+
+1. **The run directory.** Denied if an action target (§7.5)
+   - is `<config_dir>`, `<config_dir>/run` or anything below `run/`;
+   - is named `admin.token`, in any directory;
+   - contains `*`, `?`, `[` or `{a,b}` and could expand to one of these. A relative pattern counts
+     only if its last part spells at least three characters of `admin.token`, so `rm dist/*` is
+     unaffected; or
+   - is an explicit ancestor of `<config_dir>`, for `Grep` only, whose results quote file contents.
+
+   `~`, `$VAR`, `${VAR}` and `%VAR%` are expanded with the daemon's environment. `\` counts as `/`
+   and case is ignored, on every OS. Symlinks in `<config_dir>` and Git Bash drives (`/c/...`) are
+   resolved, and a relative path with the last three parts of `<config_dir>/run` matches. Besides
+   the path arguments of §7.5, any other argument that is itself a rooted path is checked (for
+   example a list of files), as are the words inside a `-c` argument. Files elsewhere in `<config_dir>` stay readable by path.
+2. **The control commands.** A shell `command` in which `gate`, `gate.exe` or `gate.cli` (by base
+   name) is directly followed by `stop`, `resume` or `session` is denied, also inside the argument
+   of `-c`, `-lc`, `-Command` or `/c`. Without this check, `CLAUDECODE= gate resume ...` would lift
+   a halt: the CLI reads the token itself, so the command never names the file. Text such as
+   `git commit -m "add gate stop"` is not matched.
+
+**Limits.** Wave 1 matches the text of a command. An agent that runs as the same OS user can hide a
+path from it, for example in a script it wrote earlier, and that process can then read a `0600`
+file. The same holds for a `Grep` without a path, whose directory GATE does not know. While a halt
+is active this does not matter for tool calls, because every one is refused; a process started
+*before* the halt keeps running. Where this matters, run the agent as another OS user or in a
+container that does not mount `<config_dir>`.
+
+### 29.3 Stop semantics
+- **Verdict.** `decision="ESCALATE"`, `gate_name="human-stop"`, `stage="deterministic"`,
+  `rule_id="builtin:human-stop"`, `shadow=False`. The reason is a fixed text for each scope, never
+  the operator's own words, which stay in the audit log and `gate status`:
+  - all: `GATE human stop: all agent actions are halted until a human resumes them.`
+  - session: `GATE human stop: this session is frozen until a human unfreezes it.`
+- **Never bypassed.** Shadow mode, `allow_mode` and the policy cannot relax it, and
+  `builtin:human-stop` is a boundary rule (§21.1). It also outranks a Policy Lock lockdown;
+  resuming does not lift a lockdown.
+- **Precedence:** global stop, then session stop, then a Loop Breaker freeze.
+- **Nothing runs.** A stopped call invokes no unit, critic or `ASK` resolver, and changes no
+  Loop Breaker counter or allow count. It is audited, traced and counted like any verdict.
+- **In-flight calls.** The stop is checked again after both waves and the resolver. A call that was
+  being evaluated when the stop arrived returns `ESCALATE`, never a late `ALLOW`.
+- **Adapters** need no new mapping for tool calls: Claude Code `continue: false`, Gemini CLI `deny`
+  with `continue: false`, AuthZEN `decision: false` with a `terminate_session` obligation,
+  `/ext-authz` `403` with `X-Gate-Decision: ESCALATE`. MCP lifecycle methods on `/ext-authz` are
+  not tool calls and still pass.
+- **Completed tools.** While a human stop covers the session, `post_action` still records the
+  ledger entry and its labels, but never calls the `output_sanitizer`. So that the agent does not
+  act on that unreviewed output, Claude `PostToolUse` answers
+  `{"continue": false, "stopReason": <reason>}` and Gemini `AfterTool` adds `"continue": false` and
+  `"reason"`. A Loop Breaker freeze leaves these routes as they were.
+- **Session stop** needs no known session: an unseen id is frozen before its first call, without
+  creating session state. Other sessions are unaffected.
+
+### 29.4 Resume and unfreeze
+- **Resume** clears the global stop only. Sessions stopped one by one or frozen by the Loop Breaker
+  stay frozen; the answer and the CLI report how many.
+- **Unfreeze** clears one session, whether a human or the Loop Breaker froze it, or both. It sets
+  `consecutive_denials` to `0` and clears `repeated_denials`; otherwise a session frozen by
+  `max_repeated_denials` would freeze again on its next denial. Provenance, taint, admitted
+  identities, allow counts and any Security Contract are kept. During a global stop it is allowed,
+  but the session stays stopped until `resume`.
+- **Nothing to clear** (not halted, or the session is not frozen): `409`, no receipt, no change.
+- **Stopping again** what is already stopped answers `200`, records the new reason and writes
+  another receipt.
+
+**Persistence.** Human stops survive `gate reload`, a crash and a service restart
+(`Restart=always`); otherwise a restart would lift a halt with no receipt.
+- They are kept in `<config_dir>/run/halt.json` (`0600`, protected by §29.2):
+  `{"version": 1, "all": null | {"reason", "operator", "since"}, "sessions": {<id>: {...}}}`.
+- The file is loaded when the app starts serving, before its first request, and deleted once
+  nothing is stopped. Loading it writes no receipt.
+- An unreadable or malformed file means a global stop (fail closed). No file, or no `run/`
+  directory, means nothing is stopped.
+- Loop Breaker freezes stay in memory only, as before.
+
+**Order of effects, failing closed.**
+- *Stop:* memory first, then `halt.json`, then the receipt. If a later step fails the stop still
+  holds; the answer has `"persisted": false` or `"receipt": null` and the CLI exits `1`.
+- *Resume and unfreeze:* take effect in memory last. If the receipt or `halt.json` cannot be
+  written, the answer is `500` and everything stays stopped. The receipt is written first; if
+  `halt.json` then fails, a second `human_stop` receipt (`not lifted: state not saved`) corrects it.
+
+### 29.5 Audit receipts
+One line per control action, in the same file, chain and DSSE signing as decisions. The predicate
+has the usual keys:
+
+| Key | Value |
+| --- | --- |
+| `action` | `human_stop`, `human_resume` or `human_unfreeze` |
+| `actor` / `gate` / `rule_id` | `human` / `human-stop` / `builtin:human-stop` |
+| `session_id` | the session, or `null` for scope `all` |
+| `target_summary` | `scope: all` or `scope: session` |
+| `reason` | the sanitized reason |
+| `decision`, `stage`, `hook_stage` | `null` (this is not a decision) |
+| `duration_ms` / `shadow` | `0.0` / `false` |
+| `human_control` | exactly `{"operator", "scope", "policy_sha256"}`; `scope` is `all` or `session` |
+| `policy_version`, `timestamp`, `seq`, `prev_digest`, `system` | as for decisions |
+
+- `subject[0].name` is `<session_id or *>/<action>`, with a keyed `hmac-sha256` digest.
+- **`reason`:** each run of whitespace and non-printable characters becomes one space, the ends are
+  trimmed, and the rest is cut to 200 characters. An empty result is refused. It is the operator's
+  free text: do not put secrets in it.
+- **`operator`:** the OS user name the CLI reports, sanitized the same way and cut to 64 characters
+  (`unknown` if empty). It is a claim by whoever holds the token, not an authenticated identity.
+- `gate audit` (summary and `--shadow-report`) skips these lines, as it does sanitizer reviews.
+- **`gate verify-audit`** checks the lines of a signed log with `--public-key`, unchanged; it still
+  rejects unsigned lines. For a log written with signing off, the new
+  `gate verify-audit <log> --chain-only` checks `seq` and `prev_digest` without a key and prints
+  `OK: N line(s) chained (signatures not checked)`. Exactly one of the two options is required.
+  Without signatures the chain shows accidental damage, not a deliberate rewrite of the whole file.
+
+### 29.6 Observability
+- **OTel logs:** body `gate.security`, metadata only.
+  - Per receipt, severity `ERROR`: `event` (the action), `scope`, `rule_id`, `policy_sha256`,
+    `seq`, `entry_digest` and, for scope `session`, `session_id_hash`. The operator and the reason
+    stay in the audit log; `seq` and `entry_digest` lead to them.
+  - Per rejected admin request, severity `WARN`: `event="admin_auth_failed"` and `route` (the route
+    template, never the requested path).
+- **Metrics:** each stopped call counts in `gate.decisions.total` with `decision="ESCALATE"`,
+  `stage="deterministic"`, `gate="human-stop"`. `gate.sessions.frozen` counts the sessions whose
+  next call would escalate: frozen by the Loop Breaker or stopped by id, each once, and during a
+  global stop also every session held in memory.
+- **`gate status`** reads `halt.json`, so it still does no network I/O. Only while something is
+  stopped does it add `halt`: `{"all": null | {"reason", "operator", "since"}, "sessions": <n>}`.
+  Exit codes are unchanged. A stopped daemon with a pending halt shows it too.
+
+### 29.7 HTTP routes and CLI
+| Route | JSON body | Success |
+| --- | --- | --- |
+| `POST /admin/stop` | `scope` (`all` / `session`), `session_id` (only with `session`), `reason`, `operator` | `200` |
+| `POST /admin/resume` | `reason`, `operator` | `200` |
+| `POST /admin/sessions/{session_id}/unfreeze` | `reason`, `operator` | `200` |
+
+- Success body: `{"action", "scope", "session_id", "frozen_sessions", "persisted", "receipt"}`,
+  where `receipt` is `{"seq", "entry_digest"}` or `null`. An invalid body, an unknown key or an
+  empty reason is `422`. A session id may contain `/`; the CLI percent-encodes it.
+
+```
+gate stop (--all | --session <id>) --reason "<text>" [--daemon-url <url>]
+gate resume --reason "<text>" [--daemon-url <url>]
+gate session unfreeze <session_id> --reason "<text>" [--daemon-url <url>]
+```
+
+- **Exit codes:** `0` done; `1` daemon unreachable, no token file, token rejected, nothing to
+  clear, or a stop that is not persisted or has no receipt; `2` usage error or refusal.
+- **Usage errors:** neither or both of `--all` / `--session`; an empty session id; a missing or
+  empty `--reason`.
+- **Agent shell:** with `CLAUDECODE` or `GEMINI_CLI` set (§28.2 rules) all three exit `2` before
+  reading the token or the network. This is a UX guardrail: a process can unset a variable. The
+  boundary is the token with §29.2, within the limits stated there.
+- **`--daemon-url`** defaults to the URL in `gate-daemon.json` (over loopback if the daemon listens
+  on every address), else `http://127.0.0.1:8000`. The
+  token is sent only over `https://`, or over `http://` to a loopback host; anything else is exit
+  `2`. The default client ignores proxy variables and follows no redirect.
+- The token is never accepted as an option and never printed.
+- `stop`, `resume` and `session` join the `Daemon` group of `gate --help`. `gate stop` halts the
+  agents; `gate down` stops the daemon.
+
+### 29.8 Pinned v0.3.4 Part 3 API surface
+- `gate.admin_token`: `TOKEN_FILE = "admin.token"`, `create_token(run_dir) -> str`,
+  `read_token(run_dir) -> str | None`, `remove_token(run_dir, token) -> None`.
+- `gate.halt` (transport-agnostic): `HUMAN_STOP_GATE`, `HUMAN_STOP_RULE`, `STOP_ALL_REASON`,
+  `STOP_SESSION_REASON`, `HALT_FILE = "halt.json"`, `NothingToClearError`,
+  `sanitize_reason(text) -> str` (`ValueError` when empty), `sanitize_operator(text) -> str`.
+- `Scheduler`: `stop_all(*, reason, operator)`, `stop_session(session_id, *, reason, operator)`,
+  `resume(*, reason, operator)`, `unfreeze_session(session_id, *, reason, operator)`; each returns
+  the `AuditReceipt` or `None` without an audit sink. `human_stop(session_id) -> GateVerdict | None`.
+- `Scheduler.attach_halt_store(store)`, `.halt`, `.halt_saved`; `gate.halt.HaltStore`, `HaltState`.
+- `gate.control_plane.touches_control_plane(action, payload) -> bool` (§29.2).
+- `gate.audit.verify_audit_chain(path) -> tuple[int, list[str]]`.
+- `gate.adapters.admin`: `create_admin_router`, `AdminToken`.
+
+## 30. v0.3.4 Part 4: Help Examples & Guides
+
+### 30.1 `--help`
+- `gate.cli_examples`: `EXAMPLES` (command path to at most four complete commands), `NOTES`,
+  `METAVARS` and `epilog(command)`. `gate <command> --help` ends with the note, then `Examples:`, one
+  command per line. Every value option has a placeholder that names its shape.
+- `gate.cli.parse_arguments(arguments) -> argparse.Namespace` parses and checks a command line without
+  running it. Tests parse every example with it.
+
+### 30.2 Guides
+- `docs/HOWTO.md` (recipes) and `docs/FAQ.md`. Tests load every YAML block into the daemon on top of
+  the `coding` template, run every `gate explain` line and compare it with its `# -> DECISION (rule)`
+  comment, and parse every other `gate` command.
+- They are not bundled: the wheel's `force-include` and the skill keep their four files (§25.6, §28.7).
+  `SKILL.md` links the version-tagged copies.
+
+## 31. v0.3.4 Part 5: Policy-Only Gateways
+
+### 31.1 `recipes/agentgateway/policy/gate.yaml`
+- agentgateway's `mcp.tool.name` is the resolved upstream name: `send_email`, without a target prefix.
+  `/ext-authz` passes that name and the arguments to the scheduler unchanged, as `pre_action`. No
+  prompt and no result arrives, so nothing is admitted and `require_origin` refuses every value.
+- The recipe ships this policy, and Compose mounts it. It extends `gate:default`. Its active rules are
+  all `DENY`, use no origin check, and match bare and `mcp__`-prefixed names:
+  `gateway-recipient-allowlist`, `gateway-url-allowlist`, `gateway-amount-ceiling`,
+  `gateway-destructive-tools`. A tool that no rule matches is allowed.
+- Two disabled rules follow: `gateway-tool-allowlist` (only listed tools), and
+  `gateway-recipient-origin` for an orchestrator that sends each prompt to
+  `POST /hook/claude/user-prompt` with the same session id.
+- `max_calls` stays a Security Contract field (§16.1); `gate.yaml` cannot set it.
+
+### 31.2 `mcp-gateway` template
+- Rule ids and `mcp-recipient-origin` are unchanged. `mcp-destructive-ask` gains the matchers
+  `(.*[_./-])?(delete|remove|destroy|drop|purge)([A-Z_./-].*)?` and
+  `.*(Delete|Remove|Destroy|Drop|Purge)([A-Z_./-].*)?`.
+- `gate.templates.FOOTERS` holds the text after the document: a disabled
+  `gateway-recipient-allowlist`. The header tells the two modes apart, and `gate init` and `gate setup`
+  point to the rule.
+
+## 32. v0.3.4 Part 6: Cursor, Codex CLI & Antigravity
+
+### 32.1 Common rules (`gate.adapters.harness`)
+- Routes: `POST /hook/<client>/pre-tool`, `/post-tool` and `/prompt` for `cursor`, `codex` and
+  `antigravity`. Core modules hold no client name.
+- **Session:** `<client>:<id>`, `<client>:default` without an id. Claude Code and Gemini CLI ids are
+  unchanged. Actor: `cursor`, `codex`, `antigravity`.
+- **Verdict:** `ALLOW` and shadowed verdicts allow. `DENY` gives `OPAQUE_DENY_REASON`, `ASK` denies with
+  `ASK_DENY_REASON` (§18.4), `ESCALATE` denies with `verdict.reason`.
+- **Stopped sessions** (§29.3, or frozen by the Loop Breaker outside shadow mode): since no client can stop
+  the turn from its pre-tool hook, the prompt route does, and for Codex the post-tool route too.
+- An event that cannot be judged (missing tool name, arguments that are no JSON object, a patch without a
+  file) gets `422` without its values, which `gate hook` turns into a deny.
+- MCP tools become `mcp__<server>__<tool>`; characters outside `A-Za-z0-9_-` become `_`.
+- **Self-protection:** `SecurityGateUnit(protected_globs=...)` takes further globs. `gate.main` and
+  `gate explain` pass `HOOK_CONFIG_GLOBS`, the hook files of these clients. Hits are
+  `builtin:self-protect`, under the same conditions as §7.7.
+
+### 32.2 Clients
+| | Cursor | Codex | Antigravity |
+|---|---|---|---|
+| Allow | `{"permission": "allow"}` | `{}` (an explicit `allow` is invalid) | `{"decision": "allow"}` |
+| Deny | `permission: deny`, `user_message`, `agent_message` | `hookSpecificOutput` with `permissionDecision: deny` and a reason | `decision: deny`, `reason` |
+| Stop | prompt: `{"continue": false, "user_message"}` | prompt, post-tool: `{"continue": false, "stopReason"}` | prompt: `injectSteps[].errorMessage`, `terminationBehavior: terminate` |
+| Session id | `conversation_id` | `session_id` | `rootConversationId`, else `conversationId` |
+
+- **Cursor:** `Shell` -> `Bash`, `Delete` -> `Edit`. `preToolUse` names an MCP tool `MCP:<tool>`, without
+  the server: `mcp__unknown__<tool>`. `beforeMCPExecution` has the server. `beforeShellExecution` and
+  `beforeReadFile` are understood but not registered, since `preToolUse` covers every tool.
+- **Codex:** each `Add File`, `Update File`, `Delete File` and `Move to` of `apply_patch` is one `Write` or
+  `Edit` event; the first that may not run decides. Everything else keeps its name.
+- **Antigravity:** `run_command`, `read_file`, `write_file`, `edit_file`, `search_web` -> `Bash`, `Read`,
+  `Write`, `Edit`, `WebSearch`; `manage_task` with `Input` -> `Bash`. `lastUserInput` is admitted (§20.3)
+  only if `conversationId` equals `rootConversationId`: a subagent's prompt is written by an agent.
+
+### 32.3 `gate hook --client C [--daemon-url URL] [--timeout SECONDS]`
+- Standard library only. Reads one UTF-8 JSON event (a BOM is accepted), picks the route from its event
+  name, and prints exactly one JSON object. Exit code `0`, also for a deny. Stderr has a diagnosis
+  without event content.
+- `--timeout` (default 10) bounds the whole exchange. Loopback daemons are never reached through a proxy.
+- Without a usable answer: pre-tool denies; Codex post-tool stops; Antigravity post-tool replaces the
+  result; Cursor cannot withhold one (`{}`); a prompt passes, which only makes `require_origin` stricter. An
+  unknown event counts as pre-tool.
+- `gate._hook_start`, imported first by `gate.cli`, runs it before the heavy imports when the console
+  script `gate hook` starts.
+
+### 32.4 `gate init --client C` (`gate.cli_clients`)
+- `claude` (default) is unchanged. The others merge into their hook file: foreign keys and hooks stay in
+  order, GATE's own are replaced, a second run changes nothing, and a file of another shape is refused
+  unwritten. An existing `gate.yaml` is kept unless `--force`. Not with `--managed` or `mcp-gateway`.
+- Hook timeout: 15 s. Cursor: `version: 1`, `failClosed: true` on `preToolUse` and `beforeMCPExecution`.
+  Codex: `onFailure: "block"` on both tool hooks. Antigravity: named hook `gate-daemon`; its `PreToolUse`
+  command ends in `|| echo <deny>`, quoted for the current OS, since a failing hook would allow the call.
+- `gate check` reads the first of these files that runs `gate hook` if there is no
+  `.claude/settings.json`.
+
+### 32.5 Shared LLM provider
+- `resolve_from_environment` serves the Blind Critic, the `ASK` resolver, `llm_strip` and the Architect.
+  Model order: `ask_resolver.model` / `output_sanitizer.model`, then `GATE_CRITIC_MODEL`, `config.json`,
+  `security_unit.critic_model` (critic only), the provider's default.

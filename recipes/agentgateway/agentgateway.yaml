@@ -24,9 +24,10 @@ mcp:
             addRequestHeaders:
               content-type: '"application/json"'
               :method: '"POST"'
-            # One gate-daemon session per MCP session, so taint and the Loop Breaker
-            # follow the agent's conversation. default() never errors on a missing field;
+            # One gate-daemon session per MCP session, so the Loop Breaker
+            # follows the agent's conversation. default() never errors on a missing field;
             # an empty session_id makes gate-daemon use the forwarded mcp-session-id header.
+            # mcp.tool.name is the bare name, without a target prefix: `send_email`.
             body: |
               {
                 "tool_name": mcp.tool.name,

@@ -633,6 +633,59 @@ def verify_audit_file(path: Path, public_key_pem: bytes) -> tuple[int, list[str]
     return verified, failures
 
 
+def _statement_of(line: str) -> dict[str, Any] | None:
+    """Decode the statement of a signed or unsigned line without checking any signature."""
+    try:
+        record = json.loads(line)
+        if isinstance(record, dict) and isinstance(record.get("payload"), str):
+            record = json.loads(base64.b64decode(record["payload"], validate=True))
+    except (ValueError, RecursionError):  # includes binascii.Error and UnicodeDecodeError
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def verify_audit_chain(path: Path) -> tuple[int, list[str]]:
+    """Check only the hash chain of an ``audit.jsonl``, signed or not (``SPEC.md`` §29.5).
+
+    Without signatures this shows accidental damage and removed or reordered lines, not a
+    deliberate rewrite of the whole file.
+
+    Parameters
+    ----------
+    path : Path
+        Audit log location.
+
+    Returns
+    -------
+    tuple[int, list[str]]
+        Number of chained lines, and one ``"line N: reason"`` per failing line.
+
+    Raises
+    ------
+    OSError
+        If the log cannot be read.
+    """
+    lines = path.read_text(encoding="utf-8").splitlines()
+    if not lines:
+        return 0, ["audit log is empty"]
+    chained = 0
+    failures: list[str] = []
+    previous_seq: int | None = None
+    for number, line in enumerate(lines, start=1):
+        statement = _statement_of(line)
+        if statement is None:
+            failures.append(f"line {number}: not a decodable audit statement")
+            previous_seq = None
+            continue
+        previous = lines[number - 2] if number > 1 else None
+        previous_seq, reason = _check_link(statement, number, previous, previous_seq)
+        if reason is None:
+            chained += 1
+        else:
+            failures.append(f"line {number}: {reason}")
+    return chained, failures
+
+
 def _check_link(
     statement: dict[str, Any],
     number: int,

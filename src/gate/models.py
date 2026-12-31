@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 HookStage = Literal["pre_action", "post_action", "pre_response"]
 Decision = Literal["ALLOW", "DENY", "ASK", "ESCALATE"]
@@ -31,6 +31,67 @@ ResolverOutcome = Literal[
 ViewDecision = Literal["ALLOW", "ASK", "DENY", "error"]
 #: A per-tool call cap: a strict ``int`` (no ``bool`` / ``str`` / ``float`` coercion), ``>= 1``.
 CallCap = Annotated[int, Field(strict=True, ge=1)]
+
+
+def _printable(value: str) -> str:
+    if not value.isprintable() or not value.strip():
+        raise ValueError("must be printable, non-blank text")
+    return value
+
+
+#: One line of descriptive metadata: 1-128 printable characters.
+Label = Annotated[str, Field(min_length=1, max_length=128), AfterValidator(_printable)]
+
+
+class SystemMetadata(BaseModel):
+    """Optional, purely descriptive ``system:`` block of ``gate.yaml`` (``SPEC.md`` §27.3).
+
+    It is copied to telemetry resource attributes and audit receipts and never influences a
+    decision.
+
+    Attributes
+    ----------
+    id : str
+        Identifier of the governed AI system.
+    role : str or None
+        ``deployer`` or ``provider``.
+    risk_tier : str or None
+        Free-form risk label.
+    owner : str or None
+        Accountable team or person.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+
+    id: Label
+    role: Literal["deployer", "provider"] | None = None
+    risk_tier: Label | None = None
+    owner: Label | None = None
+
+    @classmethod
+    def from_config(cls, block: Any) -> SystemMetadata | None:
+        """Validate the ``system:`` block of a parsed ``gate.yaml``.
+
+        Parameters
+        ----------
+        block : Any
+            The block, or ``None`` when absent.
+
+        Returns
+        -------
+        SystemMetadata or None
+            The validated metadata, or ``None`` without a block.
+
+        Raises
+        ------
+        ValueError
+            If the block is not a mapping, lacks ``id``, or has an unknown or invalid key.
+        """
+        if block is None:
+            return None
+        if not isinstance(block, Mapping):
+            raise ValueError("system must be a mapping")
+        return cls.model_validate(dict(block))
 
 
 class ProvenanceEntry(BaseModel):

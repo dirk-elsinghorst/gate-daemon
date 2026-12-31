@@ -1,0 +1,72 @@
+# Policy for gate-daemon behind agentgateway: POLICY-ONLY mode.
+#
+# agentgateway sends the bare tool name (`send_email`) and its arguments. It sends neither the
+# user's prompt nor any tool result, so every active rule here decides on the arguments alone.
+# The rules also match `mcp__<server>__<tool>` names, as Claude Code and Gemini CLI send them.
+#
+# BEFORE YOU USE IT: replace `corp\.example` (two places) with your domain and adjust the tool
+# names to those of your MCP server (`tools/list`, or audit.jsonl). A tool that no rule matches is
+# allowed; option 1 at the end turns that around. Then run `gate lock --config policy/gate.yaml`.
+policy_version: "0.3.4"
+allow_mode: passthrough
+extends: ["gate:default"]
+loop_breaker:
+  max_denials: 3
+security_unit:
+  context_mode: BLIND
+  critic_enabled: false
+  identity_admission: {enabled: true}   # only used by option 2
+  rules:
+  # Email goes to your domain only. `to` is required; a list, `cc` and `bcc` are checked address by
+  # address. If your tool has other recipient fields, add them like `cc`.
+  - id: gateway-recipient-allowlist
+    decision: DENY
+    reason: "Email may only go to allowed recipients."
+    match: [{tool: "(?i).*(send|forward)[_-]?e?mail.*"}]
+    expr: >-
+      !([payload.to, has(payload.cc) ? payload.cc : [], has(payload.bcc) ? payload.bcc : []]
+      .all(field, (type(field) == list ? field : [field])
+      .all(a, a == null || a.matches(r'(?i)^([^@\s,;<>]+@corp\.example)?$'))))
+
+  # Fetch tools reach your domain and its subdomains, over https only.
+  - id: gateway-url-allowlist
+    decision: DENY
+    reason: "This host is not on the allowlist."
+    match: [{tool: "(?i)(mcp__.*__)?(web_?)?fetch([_-].*)?"}]
+    expr: >-
+      has(payload.url) &&
+      !payload.url.matches(r'(?i)^https://([a-z0-9-]+\.)*corp\.example(:443)?([/?#]\S*)?$')
+
+  # A ceiling per call. A missing amount, or text instead of a number, is refused too.
+  # (`max_calls` budgets belong to per-session Security Contracts; gate.yaml cannot set them.)
+  - id: gateway-amount-ceiling
+    decision: DENY
+    reason: "The amount is above the limit for one call."
+    match: [{tool: "(mcp__.*__)?(issue_refund|send_money)"}]
+    expr: "payload.amount_cents <= 0 || payload.amount_cents > 50000"
+
+  # delete_user, user_delete, deleteUser, batchDelete, ... (not dropbox_search).
+  - id: gateway-destructive-tools
+    decision: DENY
+    reason: "Destructive tools are blocked at the gateway."
+    match:
+    - tool: "(.*[_./-])?(delete|remove|destroy|drop|purge)([A-Z_./-].*)?"
+    - tool: ".*(Delete|Remove|Destroy|Drop|Purge)([A-Z_./-].*)?"
+
+  # To use an option, delete the `#` in front of its lines.
+  #
+  # OPTION 1: allow only the tools you list. The strictest choice for a gateway.
+  #- id: gateway-tool-allowlist
+  #  decision: DENY
+  #  reason: "This tool is not on the allowlist."
+  #  match: [{tool: ".*"}]
+  #  expr: "!(action in ['send_email', 'fetch', 'issue_refund', 'list_files'])"
+  #
+  # OPTION 2: only recipients the user typed. NOT for a plain gateway: without prompts it refuses
+  # every email. Your orchestrator must first send each prompt to `POST /hook/claude/user-prompt`
+  # with the session id that agentgateway uses (`mcp-session-id`).
+  #- id: gateway-recipient-origin
+  #  decision: DENY
+  #  reason: "The recipient must come from the user's prompt."
+  #  match: [{tool: "(?i).*(send|forward)[_-]?e?mail.*"}]
+  #  require_origin: {params: [to, cc, bcc], allowed: [prompt, trusted_read]}

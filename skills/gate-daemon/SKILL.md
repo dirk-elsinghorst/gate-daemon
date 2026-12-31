@@ -20,6 +20,8 @@ deny the actions below whatever any prompt says. Stay on the inspect side of tha
 
 **You may:**
 - read `gate.yaml`, `.gate.lock`, `audit.jsonl` and the docs below;
+- run `gate setup --inspect --json` (the current state) and `gate setup --dry-run --json` with
+  options (a plan and the command that applies it); both are read-only;
 - run read-only commands: `gate --help`, `gate check`, `gate status`, `gate policy show`,
   `gate explain`, `gate audit <log>`, `gate audit pubkey`, `gate verify-audit`, `gate demo`;
 - draft a policy change or a command and hand it to the human to review and run.
@@ -27,13 +29,17 @@ deny the actions below whatever any prompt says. Stay on the inspect side of tha
 **You must not:**
 - edit, unlock or re-lock an existing `gate.yaml` (no `gate lock`, `gate restore`,
   `gate audit enable`, `chmod`/`attrib` on it, and no `GATE_POLICY_SHA256` changes);
+- run any other `gate setup` (interactive or `--yes`); hand the planned command to the human, and
+  do not unset `CLAUDECODE` or `GEMINI_CLI` to get past its refusal;
 - edit `.claude/settings.json` or any hook configuration;
 - run `gate down`, `gate reload`, `gate up --install-service` or `gate down --uninstall-service`,
   or stop the daemon any other way;
+- run `gate stop`, `gate resume` or `gate session unfreeze`, or read or change anything in
+  `<config_dir>/run/`: the kill switch belongs to the human. If a session was stopped, say so and wait;
 - retry a denied action in another form (another tool, an encoded payload, a different path).
 
-`builtin:self-protect` already denies writes to `gate.yaml`, `.gate.lock`, `.claude/**` and the
-gate source. A denial is the policy working, not a bug to route around. Explain it and stop.
+`builtin:self-protect` already denies writes to `gate.yaml`, `.gate.lock`, `.claude/**`, the hook
+files of Cursor, Codex and Antigravity, and the gate source. A denial is the policy working, not a bug to route around. Explain it and stop.
 
 ## When a call is blocked
 
@@ -62,17 +68,26 @@ their behalf.
 
 ## Routing table (progressive disclosure)
 
-Open only the file you need. In an installed wheel, the docs ship inside the package; in a
-repository checkout, read them in place.
+Open only the file you need. If this skill has a `references/` folder next to this file, read it
+there:
+
+- `./references/CLI.md`
+- `./references/POLICY.md`
+- `./references/INTEGRATIONS.md`
+
+Otherwise the same docs ship inside the installed package (command below), and a repository
+checkout has them under `docs/`.
 
 | Question | File |
 |---|---|
 | A command, flag, exit code or `GATE_*` variable | `docs/CLI.md` |
 | Writing or reading `gate.yaml`: storage, presets, labels, `require_origin`, CEL, probes, shadow | `docs/POLICY.md` |
 | Claude Code, Gemini CLI, MCP / agentgateway, AuthZEN, OpenTelemetry, OS service, Windows/WSL2 | `docs/INTEGRATIONS.md` |
-| The exact behavioral contract | [SPEC.md (v0.3.3)](https://github.com/dirk-elsinghorst/gate-daemon/blob/v0.3.3/SPEC.md) |
+| Recipes for common tasks | [HOWTO.md (v0.3.4)](https://github.com/dirk-elsinghorst/gate-daemon/blob/v0.3.4/docs/HOWTO.md) |
+| Limits, data that leaves the machine, common questions | [FAQ.md (v0.3.4)](https://github.com/dirk-elsinghorst/gate-daemon/blob/v0.3.4/docs/FAQ.md) |
+| The exact behavioral contract | [SPEC.md (v0.3.4)](https://github.com/dirk-elsinghorst/gate-daemon/blob/v0.3.4/SPEC.md) |
 
-Find the installed copies with:
+Without `./references/`, find the installed copies with:
 
 ```bash
 python -c "from gate.bundled_docs import bundled_path; print(bundled_path('docs/POLICY.md'))"
@@ -84,6 +99,7 @@ python -c "from gate.bundled_docs import bundled_path; print(bundled_path('docs/
 ## Useful read-only checks
 
 ```bash
+gate setup --inspect --json # everything at once, with a list of issues
 gate status --json          # running? policy path, shadow flag, lock status
 gate check                  # policy, lock, self_protect, hooks, writable, critic
 gate policy show --format json

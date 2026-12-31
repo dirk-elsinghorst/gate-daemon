@@ -138,7 +138,11 @@ def create_gemini_router(scheduler: Scheduler) -> APIRouter:
         Declared synchronously so FastAPI runs it in a worker thread: ``result`` probes may
         spawn subprocesses or call PIPs.
         """
-        scheduler.record_post_action(to_gate_event(hook, "post_action"))
+        event = to_gate_event(hook, "post_action")
+        scheduler.record_post_action(event)
+        stopped = scheduler.human_stop(event.session_id)
+        if stopped is not None:  # end the turn (SPEC.md §29.3)
+            return {"decision": "allow", "continue": False, "reason": stopped.reason}
         return {"decision": "allow"}
 
     @router.post("/before-agent")

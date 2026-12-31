@@ -19,10 +19,12 @@ Three principles shape every policy:
 ```bash
 gate init                          # coding (default): gate:default + require_origin egress rules
 gate init --template coding-strict # gate:strict, ASK on build/CI/dependency files
-gate init --template mcp-gateway   # recipient/URL origin rules for MCP tools, no hooks file
+gate init --template mcp-gateway   # origin rules for mcp__ tools, allowlist example for bare names; no hooks file
 ```
 
-Every template is zero-key: `critic_enabled: false` and `identity_admission.enabled: true`.
+Every template is zero-key: `critic_enabled: false` and `identity_admission.enabled: true`. All optional
+features, their defaults and how to switch them:
+[Optional Features & Defaults](HOWTO.md#optional-features--defaults).
 The `coding` template looks like this (abridged):
 
 ```yaml
@@ -76,7 +78,11 @@ Whichever you choose:
 1. **Built-in self-protection** is always on (`self_protect: true`, and presets refuse to turn it
    off). Any agent action other than `Read`/`Grep`/`Glob`/`LS` on `**/gate.yaml`,
    `**/.gate.lock`, `.claude/**` or `**/src/gate/**` is denied by `builtin:self-protect`. That
-   includes any `Bash` command that mentions those paths.
+   includes any `Bash` command that mentions those paths. The admin token and halt state in
+   `<config_dir>/run/`, and the commands `gate stop`, `gate resume` and `gate session`, are denied
+   for every tool, reads included, even with `self_protect: false`. This is text matching: an agent
+   running as your OS user can hide a path in a script. For a hard boundary, run it as another
+   user or in a container ([details](CLI.md#stop-and-resume-agents)).
 2. **Lock it.** `gate lock` writes `.gate.lock` (the policy's SHA-256) and a read-only snapshot
    under `~/.config/gate/snapshots/`. Then remove write permission:
 
@@ -98,6 +104,10 @@ Whichever you choose:
    refuse a mismatched policy.
 4. **Recover with `gate restore`.** It puts the verified snapshot back (atomic write, mode
    `0444`) and fails closed if the snapshot is missing or corrupt. Then run `gate reload`.
+
+`gate setup` creates a policy that is locked and read-only from the start, and turns the Blind Critic
+or signed audit on in an existing one without losing your comments. It refuses a policy that does
+not match its lock, since re-locking would approve a change nobody reviewed.
 
 After every intentional edit: `chmod 644 gate.yaml`, edit, `gate lock`, `chmod 444 gate.yaml
 .gate.lock`, `gate reload`. On Windows, `gate restore` and `gate lock` replace a read-only file
@@ -438,6 +448,9 @@ loop_breaker:
   max_repeated_denials: 3   # same (tool, rule) denials; default null (off)
 ```
 
+After a review, a human lifts the freeze with
+[`gate session unfreeze`](CLI.md#gate-session-unfreeze); both counters start again from zero.
+
 ## Optional: the output sanitizer
 
 > **Defense in depth, not a boundary.** The `output_sanitizer` is probabilistic: it can miss an
@@ -487,9 +500,14 @@ rules:
 ```
 
 The audit line records only `outcome`, `backend`, `modified` and `spans_removed`, never output
-text. With Claude Code, a changed output is returned to the agent as `updatedToolOutput`.
+text. The sanitizer runs for Claude Code only, where a changed output is returned to the agent as
+`updatedToolOutput`. The hooks of other agents and the gateway endpoints never call it.
 
 ## Architect retries
+
+The live daemon does not run the Architect: no endpoint or hook drafts a contract in 0.3.4. It only
+validates this block. The settings matter to benchmarks and to Python code that calls
+`gate.architect` itself.
 
 When a benchmark or integration drafts a Security Contract with the Architect, a reply that
 fails validation (a misspelled tool name, invalid CEL, malformed JSON) gets one corrective retry
@@ -515,4 +533,24 @@ security_unit:
 ```
 
 Configure a provider with `gate config set --provider ...` (the key goes to the OS keyring), and
-re-lock the policy.
+re-lock the policy. That provider, and the `GATE_CRITIC_*` variables, also serve `ask_resolver`,
+`output_sanitizer` (`llm_strip`) and the Architect; the name is historical. `security_unit.critic_model`
+applies only if neither `GATE_CRITIC_MODEL` nor `gate config` names a model, while
+`ask_resolver.model` and `output_sanitizer.model` override both
+([table](CLI.md#gate-config)).
+
+## Optional: describe the governed system
+
+A top-level `system:` block names the AI system this policy governs. It is copied to every
+`audit.jsonl` line (inside the signed statement) and to the OpenTelemetry resource attributes
+`gate.system.*`. It is purely descriptive and never influences a decision.
+
+```yaml
+system:
+  id: billing-agent        # required within the block
+  role: deployer           # optional: deployer | provider
+  risk_tier: limited       # optional free-form label
+  owner: team-payments     # optional
+```
+
+An unknown key, or a value that is not 1 to 128 printable characters, makes the policy invalid.

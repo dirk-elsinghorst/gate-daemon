@@ -32,10 +32,13 @@ services:
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
     volumes:
-      # A directory holding gate.yaml (e.g. `gate init --template mcp-gateway --dir ./policy`)
-      # and its .gate.lock, mounted read-only so nothing in the container can change it.
+      # The recipe's gate.yaml (edit it first) and the .gate.lock that `gate lock` writes next
+      # to it, mounted read-only so nothing in the container can change it.
       - ./policy:/policy:ro
       - gate-audit:/data
+    extra_hosts:
+      # Lets both services reach an MCP server on the Docker host by this name, also on Linux.
+      - "host.docker.internal:host-gateway"
     ports:
       # agentgateway's MCP listener (it lives in this network namespace).
       - "127.0.0.1:3000:3000"
@@ -51,7 +54,7 @@ services:
     restart: unless-stopped
 
   agentgateway:
-    image: ghcr.io/agentgateway/agentgateway:latest
+    image: ghcr.io/agentgateway/agentgateway:v1.8.1
     command: ["-f", "/config/agentgateway.yaml"]
     network_mode: "service:gate-daemon"
     volumes:

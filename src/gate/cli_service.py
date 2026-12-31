@@ -20,8 +20,11 @@ from typing import Any, Final
 import httpx
 import yaml
 
-from gate.fsutil import atomic_write
-from gate.main import parse_config
+from gate.ask_resolver import AskResolverConfig
+from gate.audit import AuditConfig
+from gate.fsutil import atomic_write, file_digest
+from gate.halt import HaltState, HaltStore
+from gate.main import AUDIT_SIGN_ENV, _env_flag, parse_config
 from gate.policy_files import (
     RestoreError,
     config_dir,
@@ -29,8 +32,10 @@ from gate.policy_files import (
     resolve_policy,
     restore_policy,
 )
+from gate.sanitizer import OutputSanitizerConfig
 from gate.service import (
     LOG_FILE,
+    SERVING_FILE,
     SYSTEMD_UNIT,
     PopenSpawner,
     Runner,
@@ -42,14 +47,29 @@ from gate.service import (
     launchd_plist_path,
     read_state,
     remove_state,
+    restart_command,
     run_command,
     systemd_unit,
     systemd_unit_path,
     write_state,
 )
+from gate.telemetry_config import TELEMETRY_FILE, telemetry_path
 from gate.units.policy import SecurityPolicy
+from gate.units.security import _critic_enabled
 
-__all__ = ["cmd_down", "cmd_reload", "cmd_restore", "cmd_status", "cmd_up"]
+__all__ = [
+    "cmd_down",
+    "cmd_reload",
+    "cmd_restore",
+    "cmd_status",
+    "cmd_up",
+    "features_text",
+    "live_state",
+    "policy_problem",
+    "run_daemon",
+    "service_file",
+    "stale_warning",
+]
 
 EXIT_OK: Final = 0
 EXIT_ERROR: Final = 1
@@ -83,11 +103,85 @@ def _runner(args: argparse.Namespace) -> Runner:
     return injected if injected is not None else run_command
 
 
-def _live_state(spawner: Spawner) -> dict[str, Any] | None:
+def live_state(spawner: Spawner) -> dict[str, Any] | None:
+    """Return the run state of the background daemon if its process is alive.
+
+    Parameters
+    ----------
+    spawner : Spawner
+        Process seam.
+
+    Returns
+    -------
+    dict[str, Any] or None
+        The recorded state.
+    """
     state = read_state(_run_dir())
     if state is not None and spawner.alive(state["pid"]):
         return state
     return None
+
+
+def _serving(spawner: Spawner) -> dict[str, Any] | None:
+    """Return the record of a live daemon that ``gate up`` did not start (service, foreground)."""
+    record = read_state(_run_dir(), SERVING_FILE)
+    return record if record is not None and spawner.alive(record["pid"]) else None
+
+
+def _config_digests(policy: Path) -> dict[str, str]:
+    """Hash the files a daemon reads once at startup (``SPEC.md`` §22.4)."""
+    return {
+        "policy_sha256": file_digest(policy),
+        "telemetry_sha256": file_digest(telemetry_path()),
+    }
+
+
+def _stale_config(state: dict[str, Any]) -> list[str]:
+    """Return which of ``policy`` and ``telemetry`` changed since the daemon started."""
+    current = _config_digests(Path(state["policy"]))
+    return [
+        key.removesuffix("_sha256")
+        for key, digest in current.items()
+        if state.get(key, digest) != digest  # absent in a state file from before v0.3.4
+    ]
+
+
+def _service_platform(args: argparse.Namespace) -> str | None:
+    """Return the platform whose service file is installed, if any."""
+    platform = _platform(args)
+    path = None if platform is None else service_file(platform)
+    return platform if path is not None and path.is_file() else None
+
+
+def _stale_warning(args: argparse.Namespace, state: dict[str, Any] | None) -> str | None:
+    if state is None or not (stale := _stale_config(state)):
+        return None
+    policy = Path(state["policy"])
+    names = {"policy": policy.name, "telemetry": TELEMETRY_FILE}
+    ours = live_state(_spawner(args)) is not None or _service_platform(args) is not None
+    apply = "`gate reload`" if ours else "restart gate-daemon"
+    advice = f"run {apply} to apply changes" if ours else f"{apply} to apply changes"
+    if "policy" in stale and lock_status(policy) in ("mismatch", "malformed"):
+        advice = f"review the policy and run `gate lock` (or `gate restore`), then {apply}"
+    changed = " and ".join(names[name] for name in stale)
+    return f"{changed} changed on disk since the daemon started; {advice}"
+
+
+def stale_warning(args: argparse.Namespace) -> str | None:
+    """Describe config that a running daemon has not loaded yet.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Carries the ``spawner`` seam.
+
+    Returns
+    -------
+    str or None
+        What changed and how to apply it; ``None`` if no daemon runs or it is up to date.
+    """
+    spawner = _spawner(args)
+    return _stale_warning(args, live_state(spawner) or _serving(spawner))
 
 
 def policy_problem(policy: Path) -> str | None:
@@ -153,6 +247,7 @@ def _start(
     run_dir = _run_dir()
     run_dir.mkdir(parents=True, exist_ok=True)
     url = daemon_url(host, port)
+    digests = _config_digests(policy)  # before the daemon reads them: never miss a change
     pid = spawner.spawn(
         daemon_argv(),
         env=daemon_env(os.environ, policy, host, port, shadow),
@@ -164,7 +259,61 @@ def _start(
         remove_state(run_dir)
         _err(f"the daemon did not become ready at {url} (see {run_dir / LOG_FILE})")
         return None
-    return write_state(run_dir, pid=pid, host=host, port=port, policy=policy, shadow=shadow)
+    return write_state(
+        run_dir, pid=pid, host=host, port=port, policy=policy, shadow=shadow, digests=digests
+    )
+
+
+def run_daemon(
+    args: argparse.Namespace, *, policy: Path, host: str, port: int, shadow: bool, wait_s: float
+) -> dict[str, Any] | None:
+    """Start the daemon and wait until it answers, replacing a running one.
+
+    The caller has already checked ``policy_problem``.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Carries the ``spawner`` and ``http_client`` seams.
+    policy : Path
+        Absolute policy path.
+    host : str
+        Bind address.
+    port : int
+        Bind port.
+    shadow : bool
+        Whether to run in shadow mode.
+    wait_s : float
+        Readiness timeout.
+
+    Returns
+    -------
+    dict[str, Any] or None
+        The new run state, or ``None`` (reported on ``stderr``) if it did not become ready.
+    """
+    spawner = _spawner(args)
+    state = live_state(spawner)
+    if state is not None:
+        spawner.terminate(state["pid"], timeout_s=STOP_TIMEOUT_S)
+    return _start(args, spawner, policy=policy, host=host, port=port, shadow=shadow, wait_s=wait_s)
+
+
+def service_file(platform: str) -> Path | None:
+    """Return where the OS service is installed on ``platform``.
+
+    Parameters
+    ----------
+    platform : str
+        ``linux``, ``darwin`` or ``windows``.
+
+    Returns
+    -------
+    Path or None
+        The unit or agent file (it may not exist); ``None`` on Windows.
+    """
+    if platform == "linux":
+        return systemd_unit_path(Path.home())
+    return launchd_plist_path(Path.home()) if platform == "darwin" else None
 
 
 def cmd_up(args: argparse.Namespace) -> int:
@@ -183,7 +332,7 @@ def cmd_up(args: argparse.Namespace) -> int:
     if args.install_service:
         return _install_service(args)
     spawner = _spawner(args)
-    state = _live_state(spawner)
+    state = live_state(spawner)
     if state is not None:
         _err(f"gate-daemon is already running (pid {state['pid']}, {state['url']})")
         return EXIT_ERROR
@@ -211,6 +360,10 @@ def cmd_up(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _not_ours(state: dict[str, Any]) -> str:
+    return f"the daemon at {state['url']} (pid {state['pid']}) was not started by `gate up`"
+
+
 def cmd_down(args: argparse.Namespace) -> int:
     """Run ``gate down`` (``SPEC.md`` §22.4) or ``gate down --uninstall-service`` (§22.5).
 
@@ -222,20 +375,76 @@ def cmd_down(args: argparse.Namespace) -> int:
     Returns
     -------
     int
-        ``0`` (also when nothing was running); ``1`` if an uninstall command failed.
+        ``0`` (also when nothing was running); ``1`` if an uninstall command failed or the running
+        daemon was not started by ``gate up``.
     """
     if args.uninstall_service:
         return _uninstall_service(args)
     spawner = _spawner(args)
-    state = _live_state(spawner)
+    state = live_state(spawner)
     if state is None:
         remove_state(_run_dir())
+        serving = _serving(spawner)
+        if serving is not None:
+            how = "stop it where you started it"
+            if _service_platform(args) is not None:
+                how = "stop the OS service with `gate down --uninstall-service`"
+            _err(f"{_not_ours(serving)}; {how}")
+            return EXIT_ERROR
         print("gate-daemon is not running")
         return EXIT_OK
     spawner.terminate(state["pid"], timeout_s=STOP_TIMEOUT_S)
     remove_state(_run_dir())
     print(f"stopped gate-daemon (pid {state['pid']})")
     return EXIT_OK
+
+
+def _halt_text(halt: HaltState) -> str:
+    parts = []
+    if halt.everything is not None:
+        stop = halt.everything
+        parts.append(f"ALL AGENTS STOPPED by {stop.operator} since {stop.since}: {stop.reason}")
+    if halt.sessions:
+        parts.append(f"{len(halt.sessions)} session(s) stopped by id")
+    return "; ".join(parts)
+
+
+def features_text(policy: Path) -> str:
+    """Summarize the optional features of the policy on disk (``SPEC.md`` §22.4).
+
+    Parameters
+    ----------
+    policy : Path
+        Policy file; it is only read.
+
+    Returns
+    -------
+    str
+        One line. ``(env in this shell)`` marks a feature that only the caller's
+        ``GATE_CRITIC_ENABLED`` or ``GATE_AUDIT_SIGN`` turns on; a running daemon's environment
+        is not visible here.
+    """
+    try:
+        config = parse_config(policy.read_bytes(), str(policy))
+        unit = SecurityPolicy.from_config(config["security_unit"])
+        signed = AuditConfig.from_config(config.get("audit")).sign
+        sanitizer = OutputSanitizerConfig.from_config(config.get("output_sanitizer")).enabled
+        resolver = AskResolverConfig.from_config(config.get("ask_resolver")).enabled
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, yaml.YAMLError):
+        return "unknown (no valid policy)"
+    features = (
+        ("critic", unit.critic_enabled, _critic_enabled(unit)),
+        ("sanitizer", sanitizer, False),
+        ("ask_resolver", resolver, False),
+        ("origin_tracking", unit.admission.enabled, False),
+        ("signed_audit", signed, _env_flag(AUDIT_SIGN_ENV)),
+    )
+    parts = [
+        f"{name} {'on' if on else 'on (env in this shell)' if env else 'off'}"
+        for name, on, env in features
+    ]
+    parts.append(f"allow_mode {config.get('allow_mode', 'passthrough')}")
+    return f"in gate.yaml: {', '.join(parts)}"
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -251,7 +460,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     int
         ``0`` when running, ``3`` when stopped.
     """
-    state = _live_state(_spawner(args))
+    spawner = _spawner(args)
+    state = live_state(spawner) or _serving(spawner)
     if state is not None:
         policy = Path(state["policy"])
         report: dict[str, Any] = {
@@ -266,11 +476,24 @@ def cmd_status(args: argparse.Namespace) -> int:
         report = {"state": "stopped", "pid": None, "url": None, "policy": str(policy)}
         report["shadow"] = None
     report["lock"] = lock_status(policy)
+    halt = HaltStore(_run_dir()).load()
+    if halt.active:  # SPEC.md §29.6
+        everything = None if halt.everything is None else halt.everything.to_json()
+        report["halt"] = {"all": everything, "sessions": len(halt.sessions)}
+    stale = _stale_warning(args, state)
     if args.json:
         print(json.dumps(report, indent=2))
+        if stale is not None:  # the JSON fields are a fixed contract
+            _err(f"warning: {stale}")
     else:
+        report["features"] = features_text(policy)
+        if stale is not None:
+            report["stale"] = stale
+        if halt.active:
+            report["halt"] = _halt_text(halt)
+        width = max(map(len, report))
         for key, value in report.items():
-            print(f"{key.rjust(6)}: {'-' if value is None else value}")
+            print(f"{key.rjust(width)}: {'-' if value is None else value}")
     return EXIT_OK if state is not None else EXIT_STOPPED
 
 
@@ -291,15 +514,24 @@ def cmd_reload(args: argparse.Namespace) -> int:
         is not valid (the running daemon is left untouched), or the restart failed.
     """
     spawner = _spawner(args)
-    state = _live_state(spawner)
+    state = live_state(spawner)
+    ours = state is not None
+    if state is None:
+        state = _serving(spawner)
     if state is None:
         _err("gate-daemon is not running; start it with `gate up`")
+        return EXIT_ERROR
+    platform = None if ours else _service_platform(args)
+    if not ours and platform is None:
+        _err(f"{_not_ours(state)}; restart it where you started it")
         return EXIT_ERROR
     policy = Path(state["policy"])
     problem = policy_problem(policy)
     if problem is not None:
         _err(f"{problem}; the running daemon was left untouched")
         return EXIT_ERROR
+    if platform is not None:
+        return _restart_service(args, spawner, state, platform)
     spawner.terminate(state["pid"], timeout_s=STOP_TIMEOUT_S)
     started = _start(
         args,
@@ -314,6 +546,24 @@ def cmd_reload(args: argparse.Namespace) -> int:
         return EXIT_ERROR
     print(f"reloaded gate-daemon at {started['url']} (pid {started['pid']})")
     return EXIT_OK
+
+
+def _restart_service(
+    args: argparse.Namespace, spawner: Spawner, state: dict[str, Any], platform: str
+) -> int:
+    """Restart the OS service and wait until its new daemon has recorded itself."""
+    if not _run_all(_runner(args), [restart_command(platform)]):
+        return EXIT_ERROR
+    deadline = time.monotonic() + args.wait
+    while True:
+        started = _serving(spawner)
+        if started is not None and started["pid"] != state["pid"]:
+            print(f"reloaded the gate-daemon service at {started['url']} (pid {started['pid']})")
+            return EXIT_OK
+        if time.monotonic() >= deadline:
+            _err(f"the gate-daemon service did not restart within {args.wait:g} s")
+            return EXIT_ERROR
+        time.sleep(READY_POLL_S)
 
 
 def cmd_restore(args: argparse.Namespace) -> int:
@@ -350,7 +600,7 @@ def cmd_restore(args: argparse.Namespace) -> int:
 
 
 def _platform(args: argparse.Namespace) -> str | None:
-    if args.platform:
+    if getattr(args, "platform", None):
         return str(args.platform)
     if sys.platform.startswith("linux"):
         return "linux"
